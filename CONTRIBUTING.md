@@ -2,7 +2,7 @@
 
 Thank you for your interest in contributing to BlockScope.
 
-BlockScope is an academic, production-structured smart contract vulnerability scanner built using FastAPI, React, PostgreSQL, Redis, and Docker.
+BlockScope is a student project: a Solidity source scanner built with FastAPI, React, PostgreSQL, Redis and Docker.
 
 This repository follows a controlled pull request (PR) workflow.
 
@@ -45,85 +45,22 @@ git checkout -b feat/add-rate-limit-middleware
 
 ## Development Setup
 
-BlockScope supports two development modes:
-
-### Option 1 – Docker (Recommended for Quick Setup)
-
-```bash
-docker compose -f docker/docker-compose.prod.yml up --build
-```
-
-Services started:
-
-- Backend (FastAPI)
-- Frontend (React)
-- PostgreSQL
-- Redis
-- Nginx reverse proxy
-
-App available at:
-
-```
-http://localhost
-```
-
----
-
-### Option 2 – Local Development (Recommended for Active Backend Development)
-
-#### Backend Setup
-
-```bash
-cd backend
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-```
-
-Start PostgreSQL locally.
-
-Run backend:
-
-```bash
-uvicorn app.main:app --reload
-```
-
-Swagger:
-
-```
-http://localhost:8000/docs
-```
-
----
-
-#### Frontend Setup
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-Frontend:
-
-```
-http://localhost:5173
-```
+Follow the quick start in [README.md](README.md). It covers running the
+backend locally with SQLite, running the whole stack with Docker Compose,
+and running the tests and linters that CI runs.
 
 ---
 
 ## Database & Migrations
 
-BlockScope uses:
-
-- PostgreSQL
-- SQLAlchemy
-- Alembic (if enabled)
+The schema is managed with Alembic; see
+[backend/docs/MIGRATIONS.md](backend/docs/MIGRATIONS.md).
 
 If models change:
 
-- Update migration files
-- Ensure schema changes are tested
+- Add a migration in `backend/alembic/versions/`
+- `backend/tests/test_auth.py` checks that a database built only from the
+  migrations has every table and column the models declare
 - Never modify production tables directly
 
 ---
@@ -171,7 +108,8 @@ Before opening a PR:
 - Docker setup still works
 - No broken imports
 - No hardcoded credentials
-- Tests pass (if applicable)
+- `python -m pytest backend/tests/` passes
+- The `lint` and `test` checks are green on the pull request
 - Documentation updated if needed
 
 PR must include:
