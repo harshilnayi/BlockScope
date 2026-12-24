@@ -675,4 +675,8 @@ if __name__ == "__main__":  # pragma: no cover
         port=getattr(settings, "PORT", 8000),
         reload=settings.DEBUG,
         log_level="debug" if settings.DEBUG else "info",
+        # X-Forwarded-For is handled by app.core.network (TRUSTED_PROXIES).
+        # With uvicorn's default, any connection from 127.0.0.1 could set
+        # its own client address through that header.
+        proxy_headers=False,
     )

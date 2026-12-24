@@ -6,6 +6,12 @@ address of the client that sent a request.  Behind a reverse proxy the TCP
 peer is the proxy, and the client address is carried in ``X-Forwarded-For``.
 That header is set by whoever sends the request, so it is only read when the
 TCP peer is one of the proxies listed in ``TRUSTED_PROXIES``.
+
+uvicorn has its own handling of the header: by default it rewrites the
+client address from ``X-Forwarded-For`` for every connection that comes from
+127.0.0.1, before this code runs.  Start uvicorn with ``--no-proxy-headers``
+(the Dockerfiles and docker-compose.yml do) so that this module is the only
+place where the header is interpreted.
 """
 
 import ipaddress

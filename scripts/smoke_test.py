@@ -74,7 +74,7 @@ def call(
         payload: Any = json.loads(text)
     except ValueError:
         payload = text
-    return status, payload, dict(response_headers.items())
+    return status, payload, {name.lower(): value for name, value in response_headers.items()}
 
 
 def check(condition: bool, description: str, detail: Any = "") -> bool:
@@ -206,7 +206,7 @@ def main() -> int:
             if status == 429:
                 limited_after = count
                 print(f"      429 after {count - 1} accepted requests: {payload}")
-                check("Retry-After" in headers, "429 response carries Retry-After")
+                check("retry-after" in headers, "429 response carries Retry-After")
                 break
         check(limited_after is not None, f"anonymous requests are limited within {args.max_requests}")
 
@@ -217,7 +217,11 @@ def main() -> int:
         status, _payload, _ = call(
             base, "GET", "/api/v1/scans?limit=1", headers={"X-Forwarded-For": "203.0.113.99"}
         )
-        check(status == 429, "a spoofed X-Forwarded-For header does not lift the limit", status)
+        check(
+            status == 429,
+            "a spoofed X-Forwarded-For header does not lift the limit",
+            f"{status} (was uvicorn started with --no-proxy-headers?)",
+        )
 
     print()
     print("PASSED" if failures == 0 else f"FAILED: {failures} check(s)")

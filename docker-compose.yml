@@ -54,7 +54,10 @@ services:
       REDIS_URL: redis://redis:6379/0
       RATE_LIMIT_ENABLED: "True"
     # Apply database migrations, then start the API with hot reload.
-    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+    # --no-proxy-headers: the application decides itself whether to read
+    # X-Forwarded-For (TRUSTED_PROXIES); uvicorn must not rewrite the client
+    # address first.
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --no-proxy-headers"
     ports:
       - "8000:8000"
     volumes:
