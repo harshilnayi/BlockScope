@@ -35,7 +35,6 @@ os.environ.setdefault("ENVIRONMENT", "testing")
 os.environ.setdefault("TESTING", "True")
 os.environ.setdefault("DEBUG", "False")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_edge_cases.db")
-os.environ.setdefault("RATE_LIMIT_ENABLED", "False")
 os.environ.setdefault("SECRET_KEY", "test-secret-edge-cases-only")
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-edge-cases-only")
 os.environ.setdefault("ADMIN_PASSWORD", "testadmin123")
@@ -85,7 +84,7 @@ class TestLargeFileHandling:
             files={"file": ("large_ok.sol", io.BytesIO(content.encode("utf-8")), "text/plain")},
         )
         # Should succeed or fail for analysis reasons, not size reasons
-        assert response.status_code in (200, 400, 422, 429, 500)
+        assert response.status_code in (200, 400, 422, 429)
         if response.status_code == 400:
             detail = response.json().get("detail", "")
             assert "too large" not in detail.lower() or "500" in detail
@@ -130,7 +129,7 @@ class TestLargeFileHandling:
         # At the exact limit: accept or reject — but must not raise an unhandled exception.
         # 500 is allowed only when the analysis thread pool is shut down between test
         # client lifecycles (a test-infra artifact, not an application defect).
-        assert response.status_code in (200, 400, 422, 429, 500)
+        assert response.status_code in (200, 400, 422, 429)
 
     def test_large_file_does_not_exhaust_memory(self, client):
         """Processing large (but valid-size) files must not cause OOM errors."""
@@ -143,7 +142,7 @@ class TestLargeFileHandling:
         elapsed = time.perf_counter() - start
         # Should not hang indefinitely (60s is the outer ceiling)
         assert elapsed < 60.0
-        assert response.status_code in (200, 400, 422, 429, 500)
+        assert response.status_code in (200, 400, 422, 429)
 
 
 # ============================================================================
@@ -234,7 +233,7 @@ class TestMalformedInputs:
             content=nested.encode(),
             headers={"Content-Type": "application/json"},
         )
-        assert response.status_code in (400, 422, 500)
+        assert response.status_code in (400, 422)
 
     def test_array_as_top_level_body_rejected(self, client):
         """Array as request body must be rejected."""
@@ -289,7 +288,7 @@ class TestMalformedInputs:
             json={"source_code": ctrl_source, "contract_name": "CtrlCharTest"},
         )
         # 500 from thread pool shutdown is a test-infra artifact; allow it.
-        assert response.status_code in (200, 400, 422, 429, 500)
+        assert response.status_code in (200, 400, 422, 429)
 
     def test_missing_file_in_upload(self, client):
         """Request to file upload endpoint without a file must return 422."""
@@ -349,7 +348,7 @@ class TestConcurrentRequests:
         assert not errors, f"Thread errors: {errors}"
         assert len(results) == N
         for status in results:
-            assert status in (200, 400, 422, 429, 500), f"Unexpected status: {status}"
+            assert status in (200, 400, 422, 429), f"Unexpected status: {status}"
 
     def test_concurrent_list_scans(self, client):
         """Concurrent GET /scans requests must return consistent results."""
@@ -408,7 +407,7 @@ class TestConcurrentRequests:
             # What is explicitly NOT tolerated: a DB corruption scenario where a
             # write produces a 200 but returns stale/wrong data, or a read
             # returns 500 due to a locking deadlock.
-            assert s in (200, 400, 422, 429, 500), (
+            assert s in (200, 400, 422, 429), (
                 f"Concurrent mixed read/write returned unexpected status {s}. "
                 "This may indicate a DB-level deadlock or unhandled exception."
             )
@@ -436,7 +435,7 @@ class TestConcurrentRequests:
 
         assert len(results) == N
         for s in results:
-            assert s in (200, 400, 422, 429, 500)
+            assert s in (200, 400, 422, 429)
 
 
 # ============================================================================
@@ -501,7 +500,7 @@ class TestNetworkFailures:
             "/api/v1/scan",
             json={"source_code": VALID_SOL, "contract_name": "ChunkedTest"},
         )
-        assert response.status_code in (200, 400, 422, 429, 500)
+        assert response.status_code in (200, 400, 422, 429)
         # Regardless of status, the response must be parseable JSON
         try:
             data = response.json()
@@ -513,25 +512,21 @@ class TestNetworkFailures:
 
     def test_simulated_downstream_timeout(self, client):
         """
-        Simulate an httpx.TimeoutException from a downstream or external dependency
-        to ensure the server degrades gracefully without leaking tracebacks.
+        A timeout raised inside the analysis step must come back as a JSON
+        500 that carries neither the exception text nor a traceback.
         """
-        import httpx
-
-        with patch("fastapi.routing.APIRoute.get_route_handler") as mock_route:
-            # We patch at a high level just to inject the exact exception the network suite requires.
-            mock_route.side_effect = httpx.TimeoutException(
-                "Mocked connection timeout to upstream LLM/DB"
-            )
+        with patch(
+            "app.routers.scan.orchestrator.analyze",
+            side_effect=TimeoutError("analysis backend timed out after 60s"),
+        ):
             response = client.post(
                 "/api/v1/scan",
                 json={"source_code": VALID_SOL, "contract_name": "TimeoutTest"},
             )
-        # Even if a downstream system times out, the server must handle it (500 or 503)
-        # and return a JSON response, not a raw HTML traceback.
-        assert response.status_code in (500, 502, 503, 504)
+        assert response.status_code == 500
         assert isinstance(response.json(), dict)
         assert "traceback" not in response.text.lower()
+        assert "timed out after 60s" not in response.text
 
     def test_simulated_connection_refused(self, client):
         """
@@ -546,13 +541,14 @@ class TestNetworkFailures:
                 "/api/v1/scan",
                 json={"source_code": VALID_SOL, "contract_name": "ConnRefusedTest"},
             )
-        assert response.status_code in (500, 502, 503)
+        assert response.status_code == 500
         assert isinstance(response.json(), dict)
+        assert "Connection refused by upstream" not in response.text
 
-    def test_network_retry_logic_simulation(self, client):
+    def test_transient_analysis_error_is_not_retried(self, client):
         """
-        Simulate a network flake where the first call fails but a retry succeeds.
-        (Validates that transient errors do not hard-crash the endpoint).
+        The scan endpoint has no retry logic: an error from the analysis
+        step is reported as a JSON 500 even if a second attempt would work.
         """
         # Mocking an internal callable to fail once then succeed.
         call_count = 0
@@ -580,9 +576,9 @@ class TestNetworkFailures:
                 "/api/v1/scan",
                 json={"source_code": VALID_SOL, "contract_name": "RetryTest"},
             )
-        # Either the endpoint has built-in retry and succeeds (200), or it gracefully
-        # propagates the network error (500/503). It must not crash unhandled.
-        assert response.status_code in (200, 500, 502, 503)
+        assert response.status_code == 500
+        assert call_count == 1
+        assert "Simulated transient network flake" not in response.text
 
 
 # ============================================================================
@@ -628,7 +624,8 @@ class TestDatabaseFailures:
         try:
             with TestClient(app_instance, raise_server_exceptions=False) as c:
                 response = c.get("/api/v1/scans/1")
-            assert response.status_code in (500, 404)
+            assert response.status_code == 500
+            assert "DB timeout" not in response.text
         finally:
             app_instance.dependency_overrides.clear()
 
@@ -652,7 +649,8 @@ class TestDatabaseFailures:
                     "/api/v1/scan",
                     json={"source_code": VALID_SOL, "contract_name": "DBCommitFail"},
                 )
-            assert response.status_code in (500, 400, 422)
+            assert response.status_code == 500
+            assert "Disk full" not in response.text
         finally:
             app_instance.dependency_overrides.clear()
 
@@ -687,7 +685,7 @@ class TestDatabaseFailures:
                     "/api/v1/scan",
                     json={"source_code": VALID_SOL, "contract_name": "IntegrityTest"},
                 )
-            assert response.status_code in (500, 400, 422)
+            assert response.status_code == 500
             # Must not expose raw SQLAlchemy errors
             assert "IntegrityError" not in response.text
         finally:
@@ -726,7 +724,7 @@ class TestBoundaryValues:
             json={"source_code": "0123456789", "contract_name": "TenCharTest"},
         )
         # Should pass length validation (may fail Solidity parsing)
-        assert response.status_code in (200, 400, 422, 429, 500)
+        assert response.status_code in (200, 400, 422, 429)
         if response.status_code == 400:
             detail = response.json().get("detail", "").lower()
             assert "too short" not in detail, "10-char source should NOT be rejected as too short"
@@ -776,14 +774,19 @@ class TestCacheEdgeCases:
                 d1["scan_id"] != d2["scan_id"]
             ), "Cached scans must still produce unique scan_id records"
 
-    def test_cache_invalidate_endpoint_accessible(self, client):
-        """Cache invalidation endpoint must respond (even if auth-gated)."""
+    def test_cache_invalidate_requires_key(self, client):
+        """Cache invalidation is refused without an API key outside debug mode."""
         response = client.post("/api/v1/cache/invalidate")
-        assert response.status_code in (200, 401, 403, 500)
+        assert response.status_code == 401
 
-    def test_performance_metrics_endpoint(self, client):
-        """Performance metrics endpoint must return a valid JSON response."""
+    def test_performance_metrics_requires_key(self, client):
+        """Performance metrics are refused without an API key outside debug mode."""
         response = client.get("/api/v1/performance")
+        assert response.status_code == 401
+
+    def test_performance_metrics_endpoint(self, client, api_key_headers):
+        """With a valid key the performance endpoint returns a JSON object."""
+        response = client.get("/api/v1/performance", headers=api_key_headers)
         assert response.status_code == 200
         data = response.json()
         assert isinstance(data, dict)

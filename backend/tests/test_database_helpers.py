@@ -17,7 +17,6 @@ os.environ.setdefault("TESTING", "True")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test.db")
 os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production-use-only")
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-not-for-production-use-only")
-os.environ.setdefault("RATE_LIMIT_ENABLED", "False")
 os.environ.setdefault("LOG_FILE_ENABLED", "False")
 os.environ.setdefault("ADMIN_PASSWORD", "testadmin123")
 

@@ -31,7 +31,6 @@ os.environ.setdefault("ENVIRONMENT", "testing")
 os.environ.setdefault("TESTING", "True")
 os.environ.setdefault("DEBUG", "False")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_security.db")
-os.environ.setdefault("RATE_LIMIT_ENABLED", "False")
 os.environ.setdefault("SECRET_KEY", "test-secret-key-security-suite-only")
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-security-only")
 os.environ.setdefault("ADMIN_PASSWORD", "testadmin123")
@@ -218,7 +217,7 @@ class TestXSSProtection:
             "/api/v1/scan",
             json={"source_code": xss_source, "contract_name": "XSSTest"},
         )
-        assert response.status_code in (200, 400, 422, 429, 500)
+        assert response.status_code in (200, 400, 422, 429)
         # Response must be valid JSON (not corrupted by the payload)
         if response.status_code == 200:
             data = response.json()
@@ -287,14 +286,13 @@ class TestCSRFProtection:
         db_session.refresh(scan)
 
         response = client.delete(f"/api/v1/scans/{scan.id}")
-        # Without API key: 401 or 404 (if security not active) or 405 (method not registered)
-        assert response.status_code in (401, 403, 404, 405)
+        assert response.status_code == 401
+        assert db_session.get(Scan, scan.id) is not None
 
     def test_cache_invalidation_requires_auth_in_production(self, client):
         """POST /api/v1/cache/invalidate requires an API key outside DEBUG mode."""
         response = client.post("/api/v1/cache/invalidate")
-        # In non-debug mode without a key → 401 or 403
-        assert response.status_code in (200, 401, 403, 500)
+        assert response.status_code == 401
 
     def test_malicious_origin_header_does_not_bypass(self, client):
         """A crafted Origin header must not bypass any controls."""
@@ -303,7 +301,7 @@ class TestCSRFProtection:
             json={"source_code": VALID_SOL, "contract_name": "CSRFOriginTest"},
             headers={"Origin": "https://evil-attacker.com"},
         )
-        assert response.status_code in (200, 400, 403, 422, 429, 500)
+        assert response.status_code in (200, 400, 403, 422, 429)
 
 
 # ============================================================================
@@ -328,7 +326,7 @@ class TestAuthenticationBypass:
     ]
 
     def test_invalid_api_keys_are_rejected(self, client):
-        """All invalid API key values must NOT grant elevated access."""
+        """A key that is sent but does not validate is refused with 401."""
         for bad_key in self.BYPASS_KEYS:
             if not bad_key:
                 continue
@@ -337,25 +335,24 @@ class TestAuthenticationBypass:
                 json={"source_code": VALID_SOL, "contract_name": "BypassTest"},
                 headers={"X-API-Key": bad_key},
             )
-            # 500 is explicitly excluded: an invalid key must never cause a server
-            # crash.  If the key-validation logic raises an unhandled exception, that
-            # is itself a security defect (info leak + denial of service surface).
-            # Valid outcomes:
-            #   200  — request processed anonymously (key ignored / treated as absent)
-            #   400  — request body invalid
-            #   401  — key format recognised but not accepted
-            #   403  — key rejected by policy
-            #   422  — FastAPI validation error
-            #   429  — rate limit hit
-            assert response.status_code in (200, 400, 401, 403, 422, 429), (
-                f"Invalid API key {bad_key!r} caused status {response.status_code}. "
-                "A 500 means the key-validation logic crashed — potential security defect."
+            assert response.status_code == 401, (
+                f"Invalid API key {bad_key!r} returned {response.status_code}; "
+                "an unknown key must never be treated as anonymous or crash the request."
             )
+
+    def test_empty_api_key_header_is_anonymous(self, client):
+        """An empty X-API-Key header is the same as sending no key."""
+        response = client.post(
+            "/api/v1/scan",
+            json={"source_code": VALID_SOL, "contract_name": "EmptyKey"},
+            headers={"X-API-Key": ""},
+        )
+        assert response.status_code == 200
 
     def test_missing_api_key_for_delete_returns_401(self, client, db_session):
         """DELETE without API key must be rejected."""
         response = client.delete("/api/v1/scans/1")
-        assert response.status_code in (401, 403, 404, 405)
+        assert response.status_code == 401
 
     def test_forged_x_request_id_does_not_bypass_auth(self, client):
         """Forged request-ID headers must not bypass any security controls."""
@@ -364,40 +361,26 @@ class TestAuthenticationBypass:
             json={"source_code": VALID_SOL, "contract_name": "ReqIDTest"},
             headers={"X-Request-ID": "admin-request-bypass"},
         )
-        assert response.status_code in (200, 400, 422, 429, 500)
+        assert response.status_code in (200, 400, 422, 429)
 
-    def test_expired_api_key_pattern_rejected(self, db_session, client):
-        """A key that is revoked in DB must not be accepted."""
+    def test_revoked_api_key_rejected(self, db_session, client):
+        """A key that works is refused with 401 once it has been revoked."""
         from app.core.auth import create_api_key, revoke_api_key
-        try:
-            raw_key, api_key_obj = create_api_key(
-                db_session, name="TempKey", tier="free"
-            )
-            key_id = api_key_obj.id
-            revoke_api_key(db_session, key_id)
 
-            response = client.post(
-                "/api/v1/scan",
-                json={"source_code": VALID_SOL, "contract_name": "RevokedKeyTest"},
-                headers={"X-API-Key": raw_key},
-            )
-            # Should proceed anonymously or fail, but not grant elevated access
-            assert response.status_code in (200, 400, 401, 422, 429, 500)
-        except Exception:
-            pytest.skip("Auth module not available in this environment")
+        raw_key, api_key_obj = create_api_key(db_session, name="TempKey", tier="free")
+        payload = {"source_code": VALID_SOL, "contract_name": "RevokedKeyTest"}
 
-    def test_rate_limit_not_bypassable_via_header_spoofing(self, client):
-        """X-Forwarded-For header spoofing must not reset rate limits."""
-        responses = []
-        for i in range(3):
-            r = client.post(
-                "/api/v1/scan",
-                json={"source_code": VALID_SOL, "contract_name": f"RateTest{i}"},
-                headers={"X-Forwarded-For": f"1.2.3.{i}"},
-            )
-            responses.append(r.status_code)
-        # At least the first request should not cause a server error
-        assert responses[0] in (200, 400, 422, 429, 500)
+        before = client.post("/api/v1/scan", json=payload, headers={"X-API-Key": raw_key})
+        assert before.status_code == 200
+
+        assert revoke_api_key(db_session, api_key_obj.id) is True
+
+        after = client.post("/api/v1/scan", json=payload, headers={"X-API-Key": raw_key})
+        assert after.status_code == 401
+
+    # Rate-limit bypass attempts (random X-API-Key values, rotating values,
+    # spoofed X-Forwarded-For) are covered in tests/test_rate_limit.py, which
+    # runs the limiter with low limits and checks that the 429 arrives.
 
     def test_negative_scan_id_rejected(self, client):
         """Negative scan IDs must be explicitly rejected."""
@@ -428,7 +411,7 @@ class TestFileUploadSecurity:
                 files={"file": (f"malware{ext}", io.BytesIO(content), "text/plain")},
             )
             # Must be rejected (400) or pass validation only for valid .sol
-            assert response.status_code in (400, 422, 500), (
+            assert response.status_code in (400, 422), (
                 f"Expected rejection for extension {ext}, got {response.status_code}"
             )
 
@@ -447,7 +430,7 @@ class TestFileUploadSecurity:
                 "/api/v1/scan/file",
                 files={"file": (name, io.BytesIO(content), "text/plain")},
             )
-            assert response.status_code in (400, 200, 422, 500), (
+            assert response.status_code in (400, 200, 422), (
                 f"Unexpected status for path traversal: {name!r}"
             )
             # If 200, verify the stored name does not contain traversal sequences
@@ -465,7 +448,7 @@ class TestFileUploadSecurity:
             "/api/v1/scan/file",
             files={"file": ("binary.sol", io.BytesIO(binary_content), "application/octet-stream")},
         )
-        assert response.status_code in (400, 422, 500)
+        assert response.status_code in (400, 422)
 
     def test_empty_file_rejected(self, client):
         """Empty files must be rejected with a validation error."""
@@ -476,14 +459,26 @@ class TestFileUploadSecurity:
         assert response.status_code in (400, 422)
 
     def test_null_byte_in_filename_rejected(self, client):
-        """Filenames containing null bytes must be rejected."""
-        null_name = "evil\x00.sol"
-        content = VALID_SOL.encode("utf-8")
+        """
+        A filename with a literal null byte is rejected with 400.
+
+        The multipart body is built by hand: httpx percent-encodes control
+        characters in ``files=`` filenames, so the byte would never reach
+        the server that way.
+        """
+        body = (
+            b"--boundary\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="evil\x00.sol"\r\n'
+            b"Content-Type: text/plain\r\n\r\n" + VALID_SOL.encode("utf-8") + b"\r\n"
+            b"--boundary--\r\n"
+        )
         response = client.post(
             "/api/v1/scan/file",
-            files={"file": (null_name, io.BytesIO(content), "text/plain")},
+            content=body,
+            headers={"Content-Type": "multipart/form-data; boundary=boundary"},
         )
-        assert response.status_code in (400, 422, 500)
+        assert response.status_code == 400
+        assert "null byte" in response.json()["detail"]
 
     def test_double_extension_rejected(self, client):
         """Double-extension filenames like 'evil.exe.sol' should be handled safely."""
@@ -494,7 +489,7 @@ class TestFileUploadSecurity:
         )
         # Either accepted (last ext is .sol) or rejected — 500 allowed only from
         # the analysis thread pool being shut down between test client lifecycles.
-        assert response.status_code in (200, 400, 422, 500)
+        assert response.status_code in (200, 400, 422)
 
     def test_invalid_utf8_file_rejected(self, client):
         """Non-UTF-8 encoded files must be rejected with a clear error."""
@@ -503,7 +498,7 @@ class TestFileUploadSecurity:
             "/api/v1/scan/file",
             files={"file": ("bad_encoding.sol", io.BytesIO(invalid_utf8), "text/plain")},
         )
-        assert response.status_code in (400, 422, 500)
+        assert response.status_code in (400, 422)
 
     def test_oversized_filename_rejected(self, client):
         """Filenames exceeding max length must be rejected."""
@@ -513,7 +508,7 @@ class TestFileUploadSecurity:
             "/api/v1/scan/file",
             files={"file": (long_name, io.BytesIO(content), "text/plain")},
         )
-        assert response.status_code in (400, 200, 422, 500)
+        assert response.status_code in (400, 200, 422)
 
     def test_script_tag_in_sol_file_sanitised(self, client):
         """A .sol file containing HTML/JS injection must be safely processed."""

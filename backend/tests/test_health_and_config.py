@@ -21,7 +21,6 @@ os.environ.setdefault("TESTING", "True")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_health_config.db")
 os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production-use-only")
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-not-for-production-use-only")
-os.environ.setdefault("RATE_LIMIT_ENABLED", "False")
 os.environ.setdefault("LOG_FILE_ENABLED", "False")
 os.environ.setdefault("ADMIN_PASSWORD", "testadmin123")
 
@@ -71,13 +70,13 @@ class TestHealthHelpers:
         redis_client.ping.return_value = True
 
         with patch.object(health.settings, "RATE_LIMIT_ENABLED", True), patch.object(
-            health.redis, "from_url", return_value=redis_client
+            health._redis_module, "from_url", return_value=redis_client
         ):
             assert health.check_redis() == {"status": "ok"}
 
     def test_check_redis_error(self):
         with patch.object(health.settings, "RATE_LIMIT_ENABLED", True), patch.object(
-            health.redis, "from_url", side_effect=RuntimeError("redis down")
+            health._redis_module, "from_url", side_effect=RuntimeError("redis down")
         ):
             result = health.check_redis()
 
@@ -85,7 +84,9 @@ class TestHealthHelpers:
         assert "redis down" in result["detail"]
 
     def test_check_redis_disabled(self):
-        with patch.object(health.settings, "RATE_LIMIT_ENABLED", False):
+        with patch.object(health.settings, "RATE_LIMIT_ENABLED", False), patch.object(
+            health.settings, "TESTING", False
+        ):
             assert health.check_redis() == {"status": "disabled"}
 
     def test_check_disk_warning_and_critical(self):
@@ -103,11 +104,11 @@ class TestHealthHelpers:
         warning_mem = SimpleNamespace(percent=90, available=512 * 1024 * 1024)
         critical_mem = SimpleNamespace(percent=97, available=256 * 1024 * 1024)
 
-        with patch.object(health.psutil, "virtual_memory", return_value=warning_mem):
+        with patch.object(health._psutil, "virtual_memory", return_value=warning_mem):
             warning = health.check_memory()
         assert warning["status"] == "warning"
 
-        with patch.object(health.psutil, "virtual_memory", return_value=critical_mem):
+        with patch.object(health._psutil, "virtual_memory", return_value=critical_mem):
             critical = health.check_memory()
         assert critical["status"] == "critical"
 
