@@ -32,7 +32,6 @@ from app.routers.scan import (  # noqa: E402
     _scan_record_to_response,
     _sanitize_source,
     _api_key_dep,
-    _conditional_rate_limit,
     SECURITY_ENABLED,
 )
 from analysis.models import Finding as PydanticFinding, ScanResult  # noqa: E402
@@ -216,7 +215,7 @@ class TestSanitizeSource:
 
 
 # ══════════════════════════════════════════════════════════════
-# _api_key_dep / _conditional_rate_limit
+# _api_key_dep
 # ══════════════════════════════════════════════════════════════
 
 class TestHelperFunctions:
@@ -224,15 +223,3 @@ class TestHelperFunctions:
     def test_api_key_dep_returns_callable(self):
         dep = _api_key_dep()
         assert callable(dep)
-
-    def test_conditional_rate_limit_returns_callable(self):
-        decorator = _conditional_rate_limit(per_minute=5)
-        # Should return a callable (decorator or lambda)
-        assert callable(decorator)
-
-    def test_conditional_rate_limit_decorator_passes_through(self):
-        decorator = _conditional_rate_limit(per_minute=5)
-        def my_func():
-            return "hello"
-        result = decorator(my_func)
-        assert callable(result)

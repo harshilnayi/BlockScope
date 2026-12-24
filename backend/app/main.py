@@ -35,11 +35,11 @@ from app.metrics import (
 from app.routers.health import router as health_router
 
 try:
-    from app.core.auth import APIKey, get_optional_api_key
+    from app.core.auth import APIKey, require_operator_key
 except ImportError:  # pragma: no cover
     APIKey = type(None)  # type: ignore[assignment,misc]
 
-    def get_optional_api_key() -> None:  # type: ignore[misc]
+    def require_operator_key() -> None:  # type: ignore[misc]
         return None
 
 # Setup logging
@@ -369,14 +369,20 @@ async def log_requests(request: Request, call_next):
         duration,
     )
 
+    # Label by route template, not by the raw path: the path is chosen by the
+    # caller, and one time series per distinct path would let anyone grow the
+    # metrics registry without bound by requesting random URLs.
+    route = request.scope.get("route")
+    endpoint = getattr(route, "path", None) or "unmatched"
+
     REQUEST_COUNT.labels(
         method=request.method,
-        endpoint=request.url.path,
+        endpoint=endpoint,
         status=response.status_code
     ).inc()
 
     REQUEST_LATENCY.labels(
-        endpoint=request.url.path
+        endpoint=endpoint
     ).observe(duration / 1000)
 
     APP_UPTIME.set(time.time() - START_TIME)
@@ -390,7 +396,8 @@ async def log_requests(request: Request, call_next):
 
 
 @app.get("/metrics")
-def metrics():
+def metrics(_operator: Optional[Any] = Depends(require_operator_key)):
+    """Prometheus metrics.  Requires a valid API key unless DEBUG is on."""
     return Response(generate_latest(), media_type="text/plain")
 
 # ----------------------------------------------
@@ -461,9 +468,9 @@ async def root():
 
 
 @app.get("/api/v1/info", tags=["System"])
-async def api_info():
+async def api_info(_operator: Optional[Any] = Depends(require_operator_key)):
     """
-    Detailed API information.
+    Detailed API information.  Requires a valid API key unless DEBUG is on.
 
     Returns:
         dict: Detailed API configuration
@@ -494,9 +501,12 @@ async def api_info():
 
 
 @app.get("/api/v1/performance", tags=["System"], summary="Performance & cache metrics")
-async def performance_metrics() -> Dict[str, Any]:
+async def performance_metrics(
+    _operator: Optional[Any] = Depends(require_operator_key),
+) -> Dict[str, Any]:
     """
-    Return live performance and cache health metrics.
+    Return live performance and cache health metrics.  Requires a valid API
+    key unless DEBUG is on.
 
     Includes analysis cache hit-rate, Slither parse-cache size,
     and database connection pool status.
@@ -553,7 +563,7 @@ async def performance_metrics() -> Dict[str, Any]:
 @app.post("/api/v1/cache/invalidate", tags=["System"], summary="Clear analysis cache")
 async def invalidate_cache(
     request: Request,
-    api_key: Optional[Any] = Depends(get_optional_api_key),
+    api_key: Optional[Any] = Depends(require_operator_key),
 ) -> Dict[str, Any]:
     """
     Evict all entries from the in-memory analysis result cache.
@@ -565,12 +575,7 @@ async def invalidate_cache(
     Returns:
         Dict with number of entries cleared.
     """
-    if not settings.DEBUG and not api_key:
-        if SECURITY_ENABLED:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="A valid API key is required to invalidate caches.",
-            )
+    if not settings.DEBUG and not api_key:  # pragma: no cover - security modules missing
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Cache invalidation is disabled outside debug mode.",

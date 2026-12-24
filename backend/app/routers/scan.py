@@ -4,9 +4,15 @@ BlockScope Scan Router.
 Endpoints:
     POST /scan          — Scan contract source code submitted as JSON.
     POST /scan/file     — Scan a .sol file uploaded via multipart form.
-    GET  /scans         — List recent scans with pagination.
+    GET  /scans         — List the caller's scans with pagination.
     GET  /scans/{id}    — Retrieve a single scan by ID.
-    DELETE /scans/{id}  — Delete a scan (requires API key when security is on).
+    DELETE /scans/{id}  — Delete a scan (requires the API key that created it).
+
+Ownership:
+    A scan submitted with a valid API key belongs to that key and is only
+    listed, returned or deleted for requests that carry the same key.  A
+    scan submitted without a key has no owner: anyone can list and read it,
+    and it cannot be deleted through the API.
 
 Design notes:
     - Code duplication is eliminated via ``_build_scan_record`` and
@@ -48,8 +54,7 @@ from sqlalchemy.orm import Session, defer
 # Security modules (optional, graceful fallback)
 # ----------------------------------------------
 try:
-    from app.core.auth import APIKey, get_optional_api_key
-    from app.core.rate_limit import rate_limit
+    from app.core.auth import APIKey, get_api_key, get_optional_api_key
     from app.core.security import FileValidator, InputSanitizer  # pragma: no cover
 
     SECURITY_ENABLED: bool = True  # pragma: no cover
@@ -61,9 +66,6 @@ except ImportError:
         return None
 
     APIKey = type(None)  # type: ignore[assignment,misc]
-
-    def rate_limit(**kwargs: Any):  # type: ignore[misc]
-        return lambda func: func
 
 
 # ----------------------------------------------
@@ -90,20 +92,19 @@ if SECURITY_ENABLED:  # pragma: no cover
 # ----------------------------------------------
 
 
-def _conditional_rate_limit(**kwargs: Any):
-    """
-    Return a rate-limit decorator only when security is enabled.
-
-    This prevents import errors when security modules are absent.
-    """
-    if SECURITY_ENABLED:  # pragma: no cover
-        return rate_limit(**kwargs)
-    return lambda func: func
-
-
 def _api_key_dep():
     """Return the appropriate API-key dependency based on security mode."""
     return get_optional_api_key if SECURITY_ENABLED else (lambda: None)
+
+
+def _owner_id(api_key: Optional[Any]) -> Optional[int]:
+    """Return the database ID of the validated API key, or ``None`` without one."""
+    return getattr(api_key, "id", None)
+
+
+def _can_read(scan: Scan, api_key: Optional[Any]) -> bool:
+    """A scan without an owner is public; an owned scan needs its own key."""
+    return scan.api_key_id is None or scan.api_key_id == _owner_id(api_key)
 
 
 def _sanitize_source(source_code: str, contract_name: str) -> tuple[str, str]:
@@ -249,6 +250,7 @@ async def _run_analysis_and_persist(
     file_path: str,
     db: Session,
     request_id: str = "",
+    owner_id: Optional[int] = None,
 ) -> ScanResponse:
     """
     Core pipeline: run analysis → persist to DB → return response.
@@ -268,6 +270,7 @@ async def _run_analysis_and_persist(
         file_path: Logical file path used for logging context only.
         db: Active database session.
         request_id: Optional request ID for log correlation.
+        owner_id: ID of the API key the scan belongs to, or ``None``.
 
     Returns:
         ``ScanResponse`` with all findings and the DB-assigned scan ID.
@@ -362,6 +365,7 @@ async def _run_analysis_and_persist(
         # Overwrite contract_name with the caller-supplied value so the DB
         # record reflects what *this* caller asked for, not the cached result.
         scan_record.contract_name = contract_name
+        scan_record.api_key_id = owner_id
         db.add(scan_record)
         db.commit()
         db.refresh(scan_record)
@@ -380,7 +384,6 @@ async def _run_analysis_and_persist(
 
 
 @router.post("/scan", response_model=ScanResponse, summary="Scan contract source code")
-@_conditional_rate_limit(per_minute=5, per_hour=20)
 async def scan_contract(
     request: ScanRequest,
     http_request: Request,
@@ -394,13 +397,14 @@ async def scan_contract(
     analysis pipeline, persists results to the database, and returns a
     structured findings report.
 
-    **Rate limits (unauthenticated):** 5 req/min · 20 req/hr
+    Rate limits are the per-client limits applied to every endpoint by
+    ``RateLimitMiddleware``; there is no separate limit for this route.
 
     Args:
         request: JSON body containing ``source_code`` and optional ``contract_name``.
         http_request: FastAPI ``Request`` object (used for request-ID correlation).
         db: Injected database session.
-        api_key: Optional API key for elevated rate limits.
+        api_key: Optional API key.  When present the scan belongs to that key.
 
     Returns:
         ``ScanResponse`` with findings, scores, and a database scan ID.
@@ -422,6 +426,7 @@ async def scan_contract(
             file_path="api_upload",
             db=db,
             request_id=request_id,
+            owner_id=_owner_id(api_key),
         )
 
     except HTTPException:
@@ -448,7 +453,6 @@ async def scan_contract(
 
 
 @router.post("/scan/file", response_model=ScanResponse, summary="Scan an uploaded .sol file")
-@_conditional_rate_limit(per_minute=5, per_hour=20)
 async def scan_contract_file(
     http_request: Request,
     file: UploadFile = File(...),
@@ -462,13 +466,14 @@ async def scan_contract_file(
     enabled), decodes UTF-8 content, then runs the same analysis pipeline as
     the JSON endpoint.
 
-    **Rate limits (unauthenticated):** 5 req/min · 20 req/hr
+    Rate limits are the per-client limits applied to every endpoint by
+    ``RateLimitMiddleware``; there is no separate limit for this route.
 
     Args:
         http_request: FastAPI ``Request`` object (request-ID correlation).
         file: Uploaded ``.sol`` file.
         db: Injected database session.
-        api_key: Optional API key for elevated rate limits.
+        api_key: Optional API key.  When present the scan belongs to that key.
 
     Returns:
         ``ScanResponse`` with findings, scores, and a database scan ID.
@@ -533,6 +538,7 @@ async def scan_contract_file(
             file_path=filename,
             db=db,
             request_id=request_id,
+            owner_id=_owner_id(api_key),
         )
 
     except HTTPException:
@@ -562,7 +568,10 @@ async def list_scans(
     api_key: Optional[Any] = Depends(_api_key_dep()),
 ) -> PaginatedScanResponse:
     """
-    Return a paginated list of historical scans, newest first.
+    Return a paginated list of the caller's scans, newest first.
+
+    With a valid API key the list contains the scans created with that key.
+    Without a key it contains the scans that were submitted without one.
 
     Heavy columns (``source_code``, ``findings``) are deferred because
     the list response uses :class:`ScanListResponse` which excludes
@@ -596,8 +605,11 @@ async def list_scans(
             # source_code can be up to 500 KB; findings is a large JSON blob.
             # Both are safely deferred because _scan_record_to_list_response()
             # does not access either column.
+            owner_id = _owner_id(api_key)
+            ownership = Scan.api_key_id.is_(None) if owner_id is None else Scan.api_key_id == owner_id
             base_query = (
                 db.query(Scan)
+                .filter(ownership)
                 .options(defer(Scan.source_code), defer(Scan.findings))
                 .order_by(Scan.scanned_at.desc())
             )
@@ -639,6 +651,10 @@ async def get_scan(
     """
     Retrieve a single scan record by its database ID.
 
+    A scan that belongs to an API key is only returned to a request that
+    carries that key.  Any other caller gets the same 404 as for an ID that
+    does not exist, so the response does not reveal that the scan exists.
+
     Args:
         scan_id: Primary key of the scan to fetch.
         http_request: FastAPI ``Request`` object.
@@ -665,7 +681,7 @@ async def get_scan(
         ):
             scan: Optional[Scan] = get_by_id(db, Scan, scan_id)
 
-        if scan is None:
+        if scan is None or not _can_read(scan, api_key):
             raise HTTPException(
                 status_code=404,
                 detail=f"Scan with ID {scan_id} was not found.",
@@ -698,37 +714,33 @@ if SECURITY_ENABLED:  # pragma: no cover
         scan_id: int,
         http_request: Request,
         db: Session = Depends(get_db),
-        api_key: Any = Depends(get_optional_api_key),
+        api_key: Any = Depends(get_api_key),
     ) -> Dict[str, str]:
         """
         Permanently delete a scan record by ID.
 
-        **Requires API key authentication.**
+        **Requires the API key that created the scan.**  A scan that belongs
+        to another key, or to no key, is reported as not found.
 
         Args:
             scan_id: Primary key of the scan to delete.
             http_request: FastAPI ``Request`` object.
             db: Injected database session.
-            api_key: API key (required — request rejected without one).
+            api_key: Validated API key (the dependency returns 401 without one).
 
         Returns:
             Confirmation message dict.
 
         Raises:
-            HTTPException: 401 without API key; 404 if not found; 500 on error.
+            HTTPException: 401 without API key; 404 if not found or not
+                owned by the caller; 500 on error.
         """
         request_id: str = getattr(http_request.state, "request_id", "")
-
-        if not api_key:
-            raise HTTPException(
-                status_code=401,
-                detail="API key is required to perform delete operations.",
-            )
 
         try:
             scan: Optional[Scan] = get_by_id(db, Scan, scan_id)
 
-            if scan is None:
+            if scan is None or scan.api_key_id != _owner_id(api_key):
                 raise HTTPException(
                     status_code=404,
                     detail=f"Scan with ID {scan_id} was not found.",
