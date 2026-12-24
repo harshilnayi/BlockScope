@@ -124,8 +124,6 @@ class AnalysisOrchestrator:
             extra={"file_path": request.file_path, "contract_name": request.contract_name},
         )
 
-
-
         # -- 1. Write shared temp file ------------------------------------
         tmp_file_path: Optional[str] = None
         slither_findings: List[PydanticFinding] = []
@@ -199,8 +197,6 @@ class AnalysisOrchestrator:
             summary=summary,
             timestamp=datetime.now(timezone.utc),
         )
-
-
 
         logger.info(
             "Analysis complete",

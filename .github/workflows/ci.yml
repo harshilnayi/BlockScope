@@ -1,0 +1,127 @@
+name: CI
+
+# The ruleset on main requires the checks named "lint" and "test", so this
+# workflow runs on every pull request, without path filters.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install linters
+        run: pip install flake8==7.0.0 bandit==1.7.6
+
+      - name: flake8
+        run: |
+          flake8 backend/app backend/analysis backend/cli backend/alembic scripts \
+            --count --show-source --statistics \
+            --max-line-length=120 \
+            --extend-ignore=E203,W503,E402,E722,E501,F541,E731,F401,F841,F811
+
+      # Fails on any finding of medium or high severity.
+      - name: bandit
+        run: bandit -r backend/app backend/analysis backend/cli scripts -ll --skip B101
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: blockscope_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements-dev.txt
+
+      # Slither needs a Solidity compiler to produce findings.
+      - name: Install solc 0.8.20
+        run: |
+          python scripts/setup_solc.py 0.8.20
+          solc --version
+
+      # The test suite itself runs on SQLite.  This step checks that the
+      # migrations apply, revert and re-apply on PostgreSQL.
+      - name: Migrations on PostgreSQL
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql://test_user:test_password@localhost:5432/blockscope_test
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+
+      # REQUIRE_REDIS and REQUIRE_SOLC turn "skipped because Redis or solc is
+      # missing" into a failure, so those tests cannot drop out unnoticed.
+      - name: Run tests with coverage
+        env:
+          REDIS_URL: redis://localhost:6379/0
+          REQUIRE_REDIS: "1"
+          REQUIRE_SOLC: "1"
+        run: python -m pytest backend/tests/ --junitxml=test-results.xml
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: |
+            coverage.xml
+            test-results.xml
+          if-no-files-found: warn
+          retention-days: 30

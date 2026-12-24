@@ -1,5 +1,7 @@
 name: Docker Build
 
+# Builds the production images and starts the development stack to check
+# that it works from a clean checkout.  Nothing is pushed to a registry.
 on:
   push:
     branches: [main]
@@ -7,6 +9,9 @@ on:
       - 'docker/**'
       - 'backend/**'
       - 'frontend/**'
+      - 'scripts/**'
+      - 'docker-compose.yml'
+      - '.dockerignore'
       - '.github/workflows/docker-build.yml'
   pull_request:
     branches: [main]
@@ -14,99 +19,82 @@ on:
       - 'docker/**'
       - 'backend/**'
       - 'frontend/**'
+      - 'scripts/**'
+      - 'docker-compose.yml'
+      - '.dockerignore'
+      - '.github/workflows/docker-build.yml'
 
 concurrency:
   group: docker-build-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  REGISTRY: ghcr.io
-  BACKEND_IMAGE: ghcr.io/shanaysoni/blockscope/backend
-  FRONTEND_IMAGE: ghcr.io/shanaysoni/blockscope/frontend
+permissions:
+  contents: read
 
 jobs:
   build-backend:
-    name: Build Backend Image
+    name: Build backend image
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to GitHub Container Registry
-        if: github.event_name == 'push'
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.BACKEND_IMAGE }}
-          tags: |
-            type=sha,prefix=
-            type=ref,event=branch
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build and push backend image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: docker/Dockerfile.backend.prod
-          push: ${{ github.event_name == 'push' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Build production backend image
+        run: docker build -f docker/Dockerfile.backend.prod -t blockscope-backend:ci .
 
   build-frontend:
-    name: Build Frontend Image
+    name: Build frontend image
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      - name: Build production frontend image
+        run: docker build -f docker/Dockerfile.frontend.prod -t blockscope-frontend:ci .
 
-      - name: Login to GitHub Container Registry
-        if: github.event_name == 'push'
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+  compose-smoke:
+    name: Compose stack smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.FRONTEND_IMAGE }}
-          tags: |
-            type=sha,prefix=
-            type=ref,event=branch
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+      # Exactly what the README quick start says, minus the frontend.
+      - name: Start database, Redis and backend
+        run: docker compose up -d --build db redis backend
 
-      - name: Build and push frontend image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: docker/Dockerfile.frontend.prod
-          push: ${{ github.event_name == 'push' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Wait for the backend
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/health; then
+              echo
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "backend did not become healthy"
+          exit 1
+
+      - name: Create an API key
+        run: |
+          KEY=$(docker compose exec -T backend python -m app.manage create-key --name ci-smoke | awk '/^key:/ {print $2}')
+          test -n "$KEY"
+          echo "::add-mask::$KEY"
+          echo "API_KEY=$KEY" >> "$GITHUB_ENV"
+
+      # Health with PostgreSQL and Redis, a scan with Slither findings, key
+      # checks, scan ownership and the Redis-backed rate limit.
+      - name: Smoke test
+        run: |
+          python3 scripts/smoke_test.py \
+            --base-url http://127.0.0.1:8000 \
+            --api-key "$API_KEY" \
+            --expect-redis --expect-slither --check-rate-limit
+
+      - name: Backend logs
+        if: failure()
+        run: docker compose logs --no-color --tail 300 backend
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down -v

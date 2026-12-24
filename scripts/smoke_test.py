@@ -9,7 +9,8 @@ Uses only the standard library, so it runs anywhere Python 3.9+ does:
 
 What it checks:
 
-  1. /health answers and reports the database as reachable.
+  1. /health answers and reports the database as reachable (with
+     --expect-redis, Redis too).
   2. Scanning the vulnerable fixture contract returns the reentrancy finding
      of the source pattern checks.  With --expect-slither it must also
      return Slither's own reentrancy-eth finding (needs solc on the server).
@@ -65,7 +66,8 @@ def call(
     for name, value in (headers or {}).items():
         request.add_header(name, value)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        # main() only accepts http:// and https:// base URLs.
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # nosec B310
             status, raw, response_headers = response.status, response.read(), response.headers
     except urllib.error.HTTPError as error:
         status, raw, response_headers = error.code, error.read(), error.headers
@@ -93,6 +95,11 @@ def main() -> int:
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
     parser.add_argument("--api-key", default=None, help="A valid API key (app.manage create-key).")
     parser.add_argument(
+        "--expect-redis",
+        action="store_true",
+        help="Fail unless /health reports Redis as ok and the service as healthy.",
+    )
+    parser.add_argument(
         "--expect-slither",
         action="store_true",
         help="Fail unless Slither's reentrancy-eth finding is returned.",
@@ -110,6 +117,8 @@ def main() -> int:
     )
     args = parser.parse_args()
     base = args.base_url.rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        parser.error("--base-url must start with http:// or https://")
     source = FIXTURE.read_text(encoding="utf-8")
 
     # 1. Health
@@ -121,6 +130,14 @@ def main() -> int:
         health,
     )
     print(f"      health: {health}")
+    if args.expect_redis:
+        check(
+            isinstance(health, dict)
+            and health.get("redis") == "ok"
+            and health.get("status") == "healthy",
+            "health reports Redis as ok and the service as healthy",
+            health,
+        )
 
     # 2. Scan the vulnerable fixture
     name = f"Smoke{uuid.uuid4().hex[:10]}"
@@ -134,9 +151,20 @@ def main() -> int:
     check("Potential Reentrancy" in titles, "source pattern check reports the reentrancy", titles)
     if args.expect_slither:
         check("reentrancy-eth" in titles, "Slither reports reentrancy-eth", titles)
+        slither_text = " ".join(
+            finding.get("description") or ""
+            for finding in findings
+            if finding.get("title") == "reentrancy-eth"
+        )
         check(
-            all("/tmp" not in (finding.get("description") or "") for finding in findings),
-            "findings do not contain server temp paths",
+            "contract.sol" in slither_text and ".sol#" in slither_text,
+            "Slither text names the file as contract.sol, not the server's temp file",
+            slither_text[:200],
+        )
+        check(
+            slither_text.count(".sol") == slither_text.count("contract.sol"),
+            "no other .sol path appears in the Slither text",
+            slither_text[:200],
         )
     elif "reentrancy-eth" not in titles:
         print("      note: no Slither finding (the server has no working solc)")
