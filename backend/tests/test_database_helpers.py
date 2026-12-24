@@ -29,8 +29,11 @@ from app.core.database import (  # noqa: E402
     get_db_context,
     init_db,
     paginate,
-    test_connection,
 )
+
+# Imported under another name: pytest would otherwise collect the helper as a
+# test of this module because its name starts with "test_".
+from app.core.database import test_connection as check_connection  # noqa: E402
 from app.models.scan import Scan  # noqa: E402 — registers Scan mapper
 from sqlalchemy import create_engine  # noqa: E402
 from sqlalchemy.orm import Session, sessionmaker  # noqa: E402
@@ -196,10 +199,10 @@ class TestGetDb:
 class TestConnectionHelpers:
 
     def test_returns_bool(self):
-        assert isinstance(test_connection(), bool)
+        assert isinstance(check_connection(), bool)
 
     def test_succeeds_with_sqlite(self):
-        assert test_connection() is True
+        assert check_connection() is True
 
     def test_init_db_is_idempotent(self):
         init_db()
@@ -211,7 +214,7 @@ class TestConnectionHelpers:
         from sqlalchemy import exc as sa_exc
         with patch("app.core.database.engine") as mock_engine:
             mock_engine.connect.side_effect = sa_exc.OperationalError("n", None, None)
-            result = test_connection()
+            result = check_connection()
         assert result is False
 
     def test_get_db_context_rollback_on_exception(self):
