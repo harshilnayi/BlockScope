@@ -10,7 +10,8 @@ from typing import Optional
 
 from app.core.config import settings
 from app.core.database import Base, get_db
-from fastapi import Depends, HTTPException, Security, status
+from app.core.network import get_client_ip
+from fastapi import Depends, HTTPException, Request, Security, status
 from fastapi.security import APIKeyHeader
 from sqlalchemy import Boolean, Column, DateTime, Index, Integer, String
 from sqlalchemy.orm import Session
@@ -33,8 +34,7 @@ class APIKey(Base):
     name = Column(String(255), nullable=False)  # Human-readable name
     description = Column(String(1000), nullable=True)
 
-    # User/Owner information
-    user_id = Column(Integer, nullable=True, index=True)  # Link to user if applicable
+    # Owner contact (free text, set by the operator who issues the key)
     owner_email = Column(String(255), nullable=True)
 
     # Status
@@ -53,9 +53,8 @@ class APIKey(Base):
     expires_at = Column(DateTime, nullable=True)  # Optional expiration
     revoked_at = Column(DateTime, nullable=True)
 
-    # Security
-    allowed_ips = Column(String(1000), nullable=True)  # Comma-separated IPs
-    allowed_domains = Column(String(1000), nullable=True)  # Comma-separated domains
+    # Optional allow-list of client addresses (comma-separated IPs)
+    allowed_ips = Column(String(1000), nullable=True)
 
     # Indexes for performance
     __table_args__ = (
@@ -116,12 +115,10 @@ def create_api_key(
     db: Session,
     name: str,
     description: Optional[str] = None,
-    user_id: Optional[int] = None,
     owner_email: Optional[str] = None,
     tier: str = "free",
     expires_in_days: Optional[int] = None,
     allowed_ips: Optional[list] = None,
-    allowed_domains: Optional[list] = None,
 ) -> tuple[str, APIKey]:
     """
     Create a new API key.
@@ -130,12 +127,10 @@ def create_api_key(
         db: Database session
         name: Human-readable name for the key
         description: Optional description
-        user_id: User ID if linked to a user
         owner_email: Owner's email
         tier: Rate limit tier (free, pro, enterprise)
         expires_in_days: Optional expiration in days
         allowed_ips: List of allowed IP addresses
-        allowed_domains: List of allowed domains
 
     Returns:
         tuple: (raw_key, api_key_model)
@@ -156,12 +151,10 @@ def create_api_key(
         key_prefix=key_prefix,
         name=name,
         description=description,
-        user_id=user_id,
         owner_email=owner_email,
         tier=tier,
         expires_at=expires_at,
         allowed_ips=",".join(allowed_ips) if allowed_ips else None,
-        allowed_domains=",".join(allowed_domains) if allowed_domains else None,
     )
 
     db.add(api_key)
@@ -171,11 +164,71 @@ def create_api_key(
     return raw_key, api_key
 
 
+def _as_utc(value: datetime) -> datetime:
+    """
+    Return ``value`` as an aware UTC datetime.
+
+    The ``DateTime`` columns are stored without a time zone, so values read
+    back from the database are naive.  They are always written in UTC.
+    """
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def find_valid_api_key(
+    db: Session, raw_key: str, client_ip: Optional[str] = None
+) -> Optional[APIKey]:
+    """
+    Look up a presented key without recording usage.
+
+    A key is valid when its hash is stored, it is active, it is not revoked,
+    it has not expired and, if it carries an IP allow-list, the client
+    address is on that list.
+
+    Args:
+        db: Database session
+        raw_key: Raw API key from request
+        client_ip: Client address, checked against the key's allow-list
+
+    Returns:
+        APIKey: API key model if valid, None otherwise
+    """
+    if not raw_key:
+        return None
+
+    api_key = (
+        db.query(APIKey)
+        .filter(
+            APIKey.key_hash == hash_api_key(raw_key),
+            APIKey.is_active.is_(True),
+            APIKey.is_revoked.is_(False),
+        )
+        .first()
+    )
+
+    if not api_key:
+        return None
+
+    # Check expiration
+    if api_key.expires_at and _as_utc(api_key.expires_at) <= datetime.now(timezone.utc):
+        return None
+
+    # Check IP restriction.  A key with an allow-list is refused when the
+    # client address is unknown.
+    if api_key.allowed_ips:
+        allowed = [ip.strip() for ip in api_key.allowed_ips.split(",") if ip.strip()]
+        if not client_ip or client_ip not in allowed:
+            return None
+
+    return api_key
+
+
 def validate_api_key(
     db: Session, raw_key: str, client_ip: Optional[str] = None
 ) -> Optional[APIKey]:
     """
-    Validate an API key and return the model if valid.
+    Validate an API key, record its use and return the model if valid.
 
     Args:
         db: Database session
@@ -185,30 +238,9 @@ def validate_api_key(
     Returns:
         APIKey: API key model if valid, None otherwise
     """
-    # Hash the provided key
-    key_hash = hash_api_key(raw_key)
-
-    # Query database
-    api_key = (
-        db.query(APIKey)
-        .filter(
-            APIKey.key_hash == key_hash, APIKey.is_active.is_(True), APIKey.is_revoked.is_(False)
-        )
-        .first()
-    )
-
-    if not api_key:
+    api_key = find_valid_api_key(db, raw_key, client_ip)
+    if api_key is None:
         return None
-
-    # Check expiration
-    if api_key.expires_at and api_key.expires_at < datetime.now(timezone.utc):
-        return None
-
-    # Check IP restriction
-    if api_key.allowed_ips and client_ip:
-        allowed = [ip.strip() for ip in api_key.allowed_ips.split(",")]
-        if client_ip not in allowed:
-            return None
 
     # Update usage
     api_key.total_requests += 1
@@ -241,24 +273,18 @@ def revoke_api_key(db: Session, key_id: int) -> bool:
     return True
 
 
-def list_api_keys(
-    db: Session, user_id: Optional[int] = None, include_revoked: bool = False
-) -> list[APIKey]:
+def list_api_keys(db: Session, include_revoked: bool = False) -> list[APIKey]:
     """
     List API keys.
 
     Args:
         db: Database session
-        user_id: Filter by user ID
         include_revoked: Include revoked keys
 
     Returns:
         list: List of API key models
     """
     query = db.query(APIKey)
-
-    if user_id:
-        query = query.filter(APIKey.user_id == user_id)
 
     if not include_revoked:
         query = query.filter(APIKey.is_revoked.is_(False))
@@ -272,13 +298,24 @@ def list_api_keys(
 api_key_header = APIKeyHeader(name=settings.API_KEY_HEADER_NAME, auto_error=False)
 
 
+def _unauthorized(detail: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail=detail,
+        headers={"WWW-Authenticate": "ApiKey"},
+    )
+
+
 async def get_api_key(
-    api_key: str = Security(api_key_header), db: Session = Depends(get_db)
+    request: Request,
+    api_key: str = Security(api_key_header),
+    db: Session = Depends(get_db),
 ) -> APIKey:
     """
     FastAPI dependency to validate API key from header.
 
     Args:
+        request: Incoming request (for the client address)
         api_key: API key from header
         db: Database session
 
@@ -289,59 +326,94 @@ async def get_api_key(
         HTTPException: If API key is invalid or missing
     """
     if not api_key:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="API key required. Please provide a valid API key in the X-API-Key header.",
-            headers={"WWW-Authenticate": "ApiKey"},
+        raise _unauthorized(
+            "API key required. Please provide a valid API key in the X-API-Key header."
         )
 
-    # Validate key
-    validated_key = validate_api_key(db, api_key)
+    validated_key = validate_api_key(db, api_key, get_client_ip(request))
 
     if not validated_key:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or expired API key",
-            headers={"WWW-Authenticate": "ApiKey"},
-        )
+        raise _unauthorized("Invalid or expired API key")
 
     return validated_key
 
 
 async def get_optional_api_key(
-    api_key: Optional[str] = Security(api_key_header), db: Session = Depends(get_db)
+    request: Request,
+    api_key: Optional[str] = Security(api_key_header),
+    db: Session = Depends(get_db),
 ) -> Optional[APIKey]:
     """
     Optional API key authentication.
-    Returns None if no key provided, validates if present.
+
+    Returns None when no key is sent.  A key that is sent but does not
+    validate is an error: the request is refused rather than handled as
+    anonymous, so a caller never silently loses the identity it asked for.
 
     Args:
+        request: Incoming request (for the client address)
         api_key: Optional API key from header
         db: Database session
 
     Returns:
         Optional[APIKey]: Validated API key or None
+
+    Raises:
+        HTTPException: 401 if a key is sent and is not valid
     """
     if not api_key:
         return None
 
-    return validate_api_key(db, api_key)
+    validated_key = validate_api_key(db, api_key, get_client_ip(request))
+
+    if not validated_key:
+        raise _unauthorized("Invalid or expired API key")
+
+    return validated_key
+
+
+async def require_operator_key(
+    request: Request,
+    api_key: Optional[str] = Security(api_key_header),
+    db: Session = Depends(get_db),
+) -> Optional[APIKey]:
+    """
+    Guard for operational endpoints (metrics, runtime info, cache control).
+
+    A valid API key is required.  With ``DEBUG=True`` the endpoints are open
+    so they can be used during local development; a key that is sent is
+    still validated.
+
+    Raises:
+        HTTPException: 401 if the key is missing (outside debug) or invalid
+    """
+    if not api_key:
+        if settings.DEBUG:
+            return None
+        raise _unauthorized("A valid API key is required for this endpoint.")
+
+    validated_key = validate_api_key(db, api_key, get_client_ip(request))
+
+    if not validated_key:
+        raise _unauthorized("Invalid or expired API key")
+
+    return validated_key
 
 
 # ==================== Rate Limit Helper ====================
 
 
-def get_rate_limits(api_key: Optional[APIKey] = None) -> dict:
+def get_rate_limits(tier: Optional[str] = None) -> dict:
     """
-    Get rate limits based on API key tier or default.
+    Get rate limits for an API key tier, or the anonymous limits.
 
     Args:
-        api_key: API key model (if authenticated)
+        tier: Tier of a validated API key, or None for a request without one
 
     Returns:
         dict: Rate limits {per_minute, per_hour, per_day}
     """
-    if not api_key:
+    if tier is None:
         # Unauthenticated limits
         return {
             "per_minute": settings.RATE_LIMIT_PER_MINUTE,
@@ -360,36 +432,4 @@ def get_rate_limits(api_key: Optional[APIKey] = None) -> dict:
         "enterprise": {"per_minute": 500, "per_hour": 5000, "per_day": 50000},
     }
 
-    return tier_limits.get(api_key.tier, tier_limits["free"])
-
-
-# ==================== Usage Example ====================
-"""
-# In your FastAPI endpoint:
-
-from fastapi import APIRouter, Depends
-from app.core.auth import get_api_key, APIKey
-
-router = APIRouter()
-
-@router.get("/protected-endpoint")
-async def protected_endpoint(
-    api_key: APIKey = Depends(get_api_key)
-):
-    # This endpoint requires valid API key
-    return {
-        "message": "Success",
-        "api_key_name": api_key.name,
-        "tier": api_key.tier
-    }
-
-@router.get("/optional-auth-endpoint")
-async def optional_auth_endpoint(
-    api_key: Optional[APIKey] = Depends(get_optional_api_key)
-):
-    # This endpoint works with or without API key
-    if api_key:
-        return {"message": "Authenticated", "tier": api_key.tier}
-    else:
-        return {"message": "Anonymous"}
-"""
+    return tier_limits.get(tier, tier_limits["free"])

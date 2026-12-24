@@ -21,7 +21,6 @@ os.environ.setdefault("DATABASE_URL", "sqlite:///./test.db")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
 os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production-use-only")
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-not-for-production-use-only")
-os.environ.setdefault("RATE_LIMIT_ENABLED", "False")
 os.environ.setdefault("LOG_FILE_ENABLED", "False")
 os.environ.setdefault("ADMIN_PASSWORD", "testadmin123")
 
@@ -231,6 +230,23 @@ contract Vulnerable {
 
 
 # ==================== API Key Fixtures ====================
+
+
+@pytest.fixture
+def api_key(db_session):
+    """Create a valid API key in the test database.  Returns ``(raw_key, model)``."""
+    import uuid
+
+    from app.core.auth import create_api_key
+
+    return create_api_key(db_session, name=f"test-{uuid.uuid4().hex[:8]}")
+
+
+@pytest.fixture
+def api_key_headers(api_key):
+    """Request headers that authenticate as the ``api_key`` fixture."""
+    raw_key, _model = api_key
+    return {"X-API-Key": raw_key}
 
 
 @pytest.fixture

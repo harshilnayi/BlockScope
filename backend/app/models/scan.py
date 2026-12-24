@@ -25,6 +25,11 @@ class Scan(Base):
     )
 
     id = Column(Integer, primary_key=True, index=True)
+    # API key that created the scan.  NULL for a scan submitted without a
+    # key; such scans are readable by anyone.
+    api_key_id = Column(
+        Integer, ForeignKey("api_keys.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     contract_name = Column(String(255), nullable=False)
     source_code = Column(Text, nullable=False)
     status = Column(String(50), default="completed")
