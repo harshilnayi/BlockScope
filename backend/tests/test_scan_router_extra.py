@@ -55,7 +55,7 @@ _FAKE = ScanResult(
     vulnerabilities_count=0,
     severity_breakdown={"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0},
     overall_score=100,
-    summary="No vulnerabilities found — SAFE [OK]",
+    summary="No findings",
 )
 
 

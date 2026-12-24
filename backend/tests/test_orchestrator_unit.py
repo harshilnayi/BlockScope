@@ -134,7 +134,7 @@ def test_analyze_with_no_rules_and_no_slither(scan_request):
 
     assert result.vulnerabilities_count == 0
     assert result.overall_score == 100
-    assert result.summary.startswith("No vulnerabilities")
+    assert result.summary == "No findings (Slither did not run; pattern checks only)"
 
 
 def test_rule_failure_does_not_break_analysis(scan_request):

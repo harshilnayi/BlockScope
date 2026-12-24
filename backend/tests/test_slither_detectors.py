@@ -145,6 +145,47 @@ class TestOrchestratorUsesDetectorResults:
             ("reentrancy-eth", "critical", 11)
         ]
         assert result.overall_score == 90
+        assert "Slither did not run" not in result.summary
+
+    def test_summary_says_when_slither_did_not_run(self):
+        """
+        A contract that Slither could not analyse and that matches no
+        pattern scores 100.  The summary must not read like a clean result.
+        """
+
+        def fail(path):
+            raise RuntimeError("InvalidCompilation: Source \"missing.sol\" not found")
+
+        orchestrator = AnalysisOrchestrator(rules=[])
+        orchestrator.slither_wrapper._available = True
+        orchestrator.slither_wrapper.parse_contract = fail
+
+        result = orchestrator.analyze(
+            ScanRequest(
+                source_code='import "./missing.sol";\ncontract Vault { }',
+                contract_name="Vault",
+                file_path="Vault.sol",
+            )
+        )
+
+        assert result.findings == []
+        assert result.overall_score == 100
+        assert result.summary == "No findings (Slither did not run; pattern checks only)"
+
+    def test_summary_of_a_clean_result_when_slither_ran(self):
+        class Parsed:
+            contracts = None
+            detectors_results = []
+
+        orchestrator = AnalysisOrchestrator(rules=[])
+        orchestrator.slither_wrapper._available = True
+        orchestrator.slither_wrapper.parse_contract = lambda path: Parsed()
+
+        result = orchestrator.analyze(
+            ScanRequest(source_code="contract Vault { }", contract_name="Vault", file_path="V.sol")
+        )
+
+        assert result.summary == "No findings"
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +229,7 @@ class TestSlitherOnFixtureContracts:
         # The server's temp file name is not part of the report.
         assert "contract.sol" in by_title["reentrancy-eth"].description
         assert "/tmp" not in by_title["reentrancy-eth"].description
+        assert "Slither did not run" not in result.summary
 
     def test_tx_origin_fixture(self, solc):
         wrapper = SlitherWrapper(timeout=180)

@@ -60,6 +60,12 @@ _SEVERITY_WEIGHTS: Dict[str, int] = {
     "info": 0,
 }
 
+# Appended to the summary when Slither produced no result for a scan: it is
+# not installed, there is no matching compiler, the contract does not
+# compile, or the run timed out.  Without it a caller cannot tell a contract
+# that Slither found nothing in from one that Slither never analysed.
+SLITHER_DID_NOT_RUN = "Slither did not run; pattern checks only"
+
 # Slither impact → internal severity mapping
 _SLITHER_IMPACT_MAP: Dict[str, str] = {
     "High": "critical",
@@ -127,6 +133,7 @@ class AnalysisOrchestrator:
         # -- 1. Write shared temp file ------------------------------------
         tmp_file_path: Optional[str] = None
         slither_findings: List[PydanticFinding] = []
+        slither_ran = False
         rule_findings: List[PydanticFinding] = []
 
         try:
@@ -138,7 +145,7 @@ class AnalysisOrchestrator:
 
             # -- 2. Concurrent analysis -----------------------------------
             future_slither = _ANALYSIS_POOL.submit(
-                self._run_slither_analysis_from_file,
+                self._slither_pass,
                 tmp_file_path,
             )
             future_rules = _ANALYSIS_POOL.submit(
@@ -151,7 +158,7 @@ class AnalysisOrchestrator:
                 try:
                     result_findings = future.result()
                     if future is future_slither:
-                        slither_findings = result_findings
+                        slither_findings, slither_ran = result_findings
                         logger.info(
                             "Slither scan complete",
                             extra={"finding_count": len(slither_findings)},
@@ -185,6 +192,8 @@ class AnalysisOrchestrator:
         severity_breakdown = self._calculate_severity_breakdown(all_findings)
         overall_score = self._calculate_score(all_findings)
         summary = self._generate_summary(severity_breakdown, overall_score)
+        if not slither_ran:
+            summary = f"{summary} ({SLITHER_DID_NOT_RUN})"
         contract_name = request.contract_name or self._extract_contract_name(request.source_code)
 
         result = ScanResult(
@@ -228,11 +237,23 @@ class AnalysisOrchestrator:
         Returns:
             List of :class:`PydanticFinding` from Slither detectors.
         """
+        return self._slither_pass(tmp_file_path)[0]
+
+    def _slither_pass(self, tmp_file_path: str) -> Tuple[List[PydanticFinding], bool]:
+        """
+        Run Slither and report whether it produced a result.
+
+        Returns:
+            The findings, and ``True`` if Slither compiled the contract and
+            its detectors ran.  ``False`` means there is no Slither result
+            for this contract, which is different from "no findings".
+        """
         if not self.slither_wrapper.available:
             logger.warning("Slither not available — skipping static analysis")
-            return []
+            return [], False
 
         findings: List[PydanticFinding] = []
+        ran = False
         try:
             slither_obj = self.slither_wrapper.parse_contract(tmp_file_path)
             if slither_obj and hasattr(slither_obj, "detectors_results"):
@@ -243,12 +264,13 @@ class AnalysisOrchestrator:
                             finding.description, tmp_file_path
                         )
                         findings.append(finding)
+            ran = bool(slither_obj)
         except Exception as exc:
             logger.warning(
                 "Slither analysis failed — continuing without static findings",
                 exc_info=exc,
             )
-        return findings
+        return findings, ran
 
     def _run_rule_analysis_from_file(
         self, tmp_file_path: str, request: ScanRequest
@@ -480,7 +502,8 @@ class AnalysisOrchestrator:
 
         Returns:
             String such as ``"2 critical, 1 high — UNSAFE [FAIL]"``, or
-            ``"No vulnerabilities found — SAFE [OK]"`` when clean.
+            ``"No findings"`` when nothing matched.  "No findings" is a
+            statement about the checks that ran, not about the contract.
         """
         parts: List[str] = []
         for level in ("critical", "high", "medium", "low"):
@@ -489,7 +512,7 @@ class AnalysisOrchestrator:
                 parts.append(f"{count} {level}")
 
         if not parts:
-            return "No vulnerabilities found — SAFE [OK]"
+            return "No findings"
 
         if score >= 80:
             status = "GOOD [OK]"
