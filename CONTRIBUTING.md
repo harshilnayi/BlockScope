@@ -87,7 +87,8 @@ If models change:
 
 ## Commit Message Convention
 
-Use conventional commits:
+Pull requests are squash-merged, so the pull request title becomes the one
+commit on `main`. Give the pull request a conventional-commit title:
 
 | Type | Example |
 |------|---------|
@@ -96,6 +97,9 @@ Use conventional commits:
 | docs | `docs: update API examples` |
 | refactor | `refactor: extract db session logic` |
 | test | `test: add integration test for scan endpoint` |
+
+Commits inside a branch are not checked. Write messages that say what
+changed and why; they are what a reviewer reads.
 
 ---
 
