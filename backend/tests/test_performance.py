@@ -223,14 +223,37 @@ class TestSlitherWrapperPerformance:
 class TestOrchestratorCaching:
     """Verify the orchestrator uses the cache correctly."""
 
-    def test_second_analysis_returns_cached_result(self):
-        """Identical source code should be served from cache on 2nd call."""
+    def test_second_analysis_reuses_the_parsed_contract(self):
+        """
+        The Slither parse of identical source is cached by content hash, so
+        a second analysis does not start another parse.
+
+        The parse step is replaced by a counter.  The earlier version of
+        this test compared wall-clock times of two real runs, which only
+        differ when a Solidity compiler is installed: without one the parse
+        fails both times, nothing is cached, and the test failed.
+        """
         from analysis.orchestrator import AnalysisOrchestrator
         from analysis.models import ScanRequest
-        from analysis.cache import analysis_cache
+        from analysis.slither_wrapper import SlitherWrapper
 
-        analysis_cache.clear()
+        class Parsed:
+            contracts = None
+            detectors_results = []
+
+        parses = []
+
+        def count_parse(path):
+            parses.append(path)
+            return Parsed()
+
+        SlitherWrapper.clear_parse_cache()
         orchestrator = AnalysisOrchestrator(rules=[])
+        wrapper = orchestrator.slither_wrapper
+        wrapper._available = True
+        wrapper._Slither = object
+        wrapper._should_use_subprocess_timeout = lambda parser_cls: True
+        wrapper._parse_contract_with_subprocess = count_parse
 
         request = ScanRequest(
             source_code=SAMPLE_CONTRACT,
@@ -238,21 +261,15 @@ class TestOrchestratorCaching:
             file_path="test.sol",
         )
 
-        t0 = time.perf_counter()
-        result1 = orchestrator.analyze(request)
-        first_ms = _elapsed_ms(t0)
+        try:
+            result1 = orchestrator.analyze(request)
+            result2 = orchestrator.analyze(request)
+        finally:
+            SlitherWrapper.clear_parse_cache()
 
-        t0 = time.perf_counter()
-        result2 = orchestrator.analyze(request)
-        second_ms = _elapsed_ms(t0)
-
+        assert len(parses) == 1
         assert result1.contract_name == result2.contract_name
         assert result1.overall_score == result2.overall_score
-        # Cache hit should be at least 5× faster than the first call
-        assert second_ms < first_ms * 0.2, (
-            f"Cache hit should be near-instant; got {second_ms:.1f} ms "
-            f"(first call was {first_ms:.1f} ms)"
-        )
 
     def test_different_source_code_not_cached(self):
         """Two different contracts must produce independent results."""
