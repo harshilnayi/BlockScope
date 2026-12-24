@@ -3,35 +3,20 @@ Analysis Orchestrator — Coordinates all vulnerability detection tools.
 
 This module orchestrates the complete security analysis pipeline:
 
-1. Checks the :class:`~analysis.cache.AnalysisCache` for an existing result.
-2. Runs Slither static analysis via :class:`SlitherWrapper`.
-3. Executes custom vulnerability detection rules (concurrently with Slither).
+1. Runs Slither's detectors via :class:`SlitherWrapper`.  This needs a
+   Solidity compiler; when it is missing or the contract does not compile,
+   the step is logged and skipped.
+2. Executes registered :class:`VulnerabilityRule` objects (none are
+   registered by the API or the CLI today).
+3. Runs the source pattern checks in ``analysis/source_rules.py``.
 4. Aggregates and deduplicates findings.
-5. Calculates security scores.
-6. Returns a comprehensive :class:`~analysis.models.ScanResult`.
+5. Calculates the score.
+6. Returns a :class:`~analysis.models.ScanResult`.
 
-Performance notes:
-  - Identical contracts are served from the in-memory LRU cache (30-min TTL).
-  - Slither analysis and rule detection share a single temp file.
-  - Both passes run through a ``ThreadPoolExecutor`` when multiple CPU cores
-    are available, reducing wall-clock time by ~40–60 % on average hardware.
-
-Two-tier cache architecture
----------------------------
-BlockScope uses **two independent LRU caches** keyed by the same SHA-256
-hash of ``(source_code, contract_name)``:
-
-* **Router cache** (``_analysis_cache`` in ``app/routers/scan.py``):
-  512 entries, 30-min TTL.  Checked *before* the orchestrator is even
-  called.  A hit here means ``orchestrator.analyze()`` is never invoked.
-
-* **Orchestrator cache** (``analysis_cache`` in ``analysis/cache.py``):
-  128-entry default, 30-min TTL.  Only reached on a router cache miss.
-  Provides a defence-in-depth safety net for scan requests that bypass the
-  router (e.g. direct in-process calls from tests or the CLI profiler).
-
-On a **router hit**: analysis is skipped entirely; only a DB insert runs.
-On a **router miss**: Slither runs.
+Notes:
+  - Slither analysis and rule detection share a single temp file and run
+    on a shared ``ThreadPoolExecutor``.
+  - Result caching is done by the scan router, not here.
 """
 
 import logging
@@ -121,14 +106,12 @@ class AnalysisOrchestrator:
 
         Steps:
 
-        1. Check the analysis cache — return immediately on hit.
-        2. Write a single shared temp file for both Slither and rule passes.
-        3. Run Slither and custom rules concurrently via a thread pool.
-        4. Run lightweight source-based rules (no compiler dependency).
-        5. Deduplicates findings.
-        6. Calculates severity breakdown and security score.
-        7. Generates a human-readable summary.
-        8. Stores the result in the cache and returns a :class:`ScanResult`.
+        1. Write a single shared temp file for both Slither and rule passes.
+        2. Run Slither and custom rules concurrently via a thread pool.
+        3. Run lightweight source-based rules (no compiler dependency).
+        4. Deduplicate findings.
+        5. Calculate severity breakdown and security score.
+        6. Generate a human-readable summary and return a :class:`ScanResult`.
 
         Args:
             request: ``ScanRequest`` containing source code and metadata.
@@ -143,7 +126,7 @@ class AnalysisOrchestrator:
 
 
 
-        # -- 2. Write shared temp file ------------------------------------
+        # -- 1. Write shared temp file ------------------------------------
         tmp_file_path: Optional[str] = None
         slither_findings: List[PydanticFinding] = []
         rule_findings: List[PydanticFinding] = []
@@ -155,7 +138,7 @@ class AnalysisOrchestrator:
                 tmp_file.write(request.source_code)
                 tmp_file_path = tmp_file.name
 
-            # -- 3. Concurrent analysis -----------------------------------
+            # -- 2. Concurrent analysis -----------------------------------
             future_slither = _ANALYSIS_POOL.submit(
                 self._run_slither_analysis_from_file,
                 tmp_file_path,
@@ -190,14 +173,14 @@ class AnalysisOrchestrator:
         finally:
             _remove_temp_file(tmp_file_path)
 
-        # -- 4. Source-based rules (no compiler required) -----------------
+        # -- 3. Source-based rules (no compiler required) -----------------
         source_rule_findings = self._run_source_rule_analysis(request)
         logger.info(
             "Source rule scan complete",
             extra={"finding_count": len(source_rule_findings)},
         )
 
-        # -- 5-7. Aggregate, score, summarise -----------------------------
+        # -- 4-6. Aggregate, score, summarise -----------------------------
         all_findings = self._merge_and_deduplicate(
             slither_findings, rule_findings + source_rule_findings
         )
@@ -260,6 +243,9 @@ class AnalysisOrchestrator:
                 for detector_result in slither_obj.detectors_results:
                     finding = self._convert_slither_finding(detector_result)
                     if finding:
+                        finding.description = _hide_temp_path(
+                            finding.description, tmp_file_path
+                        )
                         findings.append(finding)
         except Exception as exc:
             logger.warning(
@@ -551,6 +537,20 @@ class AnalysisOrchestrator:
 # ----------------------------------------------
 # Module-level utilities
 # ----------------------------------------------
+
+
+def _hide_temp_path(text: str, tmp_file_path: str) -> str:
+    """
+    Replace references to the server-side temp file in a Slither message.
+
+    Slither descriptions name the analysed file (``../tmp/tmpab12.sol#5-9``).
+    That path is an implementation detail of the server, so it is replaced
+    with a fixed name before the text is returned to the caller.
+    """
+    basename = os.path.basename(tmp_file_path)
+    if not basename:
+        return text
+    return re.sub(r"[^\s()]*" + re.escape(basename), "contract.sol", text)
 
 
 def _remove_temp_file(path: Optional[str]) -> None:

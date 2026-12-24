@@ -1,6 +1,8 @@
 """
 BlockScope API - Main Application
-Secure, production-ready FastAPI application with comprehensive security features
+
+Builds the FastAPI app: request-ID and logging middleware, security headers,
+CORS, rate limiting, Prometheus metrics, system endpoints and the scan router.
 """
 
 import logging
@@ -274,8 +276,10 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title=settings.APP_NAME,
     description=(
-        "BlockScope — Smart Contract Vulnerability Scanner. "
-        "Detects reentrancy, integer overflows, access control issues and more."
+        "BlockScope scans Solidity source code. Findings come from Slither's "
+        "detectors when a Solidity compiler is installed, and from five "
+        "source pattern checks (reentrancy, tx.origin, selfdestruct, "
+        "delegatecall, unchecked low-level calls)."
     ),
     version=settings.APP_VERSION,
     docs_url="/docs" if settings.ENABLE_API_DOCS else None,

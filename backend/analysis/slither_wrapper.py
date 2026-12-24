@@ -1,5 +1,10 @@
 """
-Wrapper around Slither for AST parsing.
+Wrapper around Slither: compiles and parses a contract, then runs Slither's
+detectors on it.
+
+Slither needs a Solidity compiler (``solc``).  Without one the parse fails,
+the orchestrator logs a warning and the scan result contains only the
+findings of the source pattern checks in ``analysis/source_rules.py``.
 
 Performance improvements over the original:
   - Timeout protection  - parse_contract() abandons long-running parses after
@@ -96,13 +101,46 @@ def _can_pickle(value: Any) -> bool:
         return False
 
 
+# Detector impact levels that are reported.  Slither's "Informational" and
+# "Optimization" detectors (naming conventions, pragma style, gas hints) are
+# not run: they are not vulnerabilities and would lower every score.
+_REPORTED_IMPACTS = ("High", "Medium", "Low")
+
+
+def _run_detectors(slither_obj: Any) -> list:
+    """
+    Register Slither's built-in detectors and return their results.
+
+    ``Slither(path)`` only compiles and parses.  Detectors have to be
+    registered and run explicitly, which is what the ``slither`` command
+    line tool does.  Each result is a plain dict with the keys ``check``,
+    ``impact``, ``confidence``, ``description`` and ``elements``.
+    """
+    import inspect
+
+    from slither.detectors import all_detectors
+    from slither.detectors.abstract_detector import AbstractDetector, classification_txt
+
+    for _name, detector in inspect.getmembers(all_detectors, inspect.isclass):
+        if not issubclass(detector, AbstractDetector) or detector is AbstractDetector:
+            continue
+        if classification_txt.get(detector.IMPACT) not in _REPORTED_IMPACTS:
+            continue
+        slither_obj.register_detector(detector)
+
+    results: list = []
+    for detector_results in slither_obj.run_detectors():
+        results.extend(detector_results)
+    return results
+
+
 def _parse_contract_subprocess(file_path: str, result_queue: Any) -> None:
     """Worker entrypoint that runs Slither in a killable child process."""
     try:
         from slither import Slither
 
         slither_obj = Slither(file_path)
-        detectors_results = getattr(slither_obj, "detectors_results", [])
+        detectors_results = _run_detectors(slither_obj)
         contracts = getattr(slither_obj, "contracts", None)
         contracts_serialized = True
 
