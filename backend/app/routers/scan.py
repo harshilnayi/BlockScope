@@ -32,13 +32,15 @@ from analysis import AnalysisOrchestrator
 from analysis import ScanRequest as AnalysisScanRequest
 from analysis.cache import analysis_cache as _analysis_cache
 from analysis.models import ScanResult
+from app.core.auth import get_api_key, get_optional_api_key
 from app.core.config import settings
 from app.core.database import get_by_id, get_db, paginate, paginate_with_total
 from app.core.logger import PerformanceTimer, log_error_context, logger
 from app.metrics import CACHE_HITS, CACHE_MISSES
 from app.models.scan import Scan
+from app.core.security import FileValidator, InputSanitizer
 from app.schemas.scan_schema import PaginatedScanResponse, ScanListResponse, ScanRequest, ScanResponse
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Path, Request, UploadFile
 from sqlalchemy.orm import Session, defer
 
 # Router-level analysis cache.
@@ -49,24 +51,6 @@ from sqlalchemy.orm import Session, defer
 #   - Hit/miss statistics accessible via .stats
 # Every request still inserts its own DB row so each caller gets a unique
 # scan_id; only the expensive Slither analysis is de-duplicated.
-
-# ----------------------------------------------
-# Security modules (optional, graceful fallback)
-# ----------------------------------------------
-try:
-    from app.core.auth import APIKey, get_api_key, get_optional_api_key
-    from app.core.security import FileValidator, InputSanitizer  # pragma: no cover
-
-    SECURITY_ENABLED: bool = True  # pragma: no cover
-except ImportError:
-    SECURITY_ENABLED = False
-    logger.warning("Security modules not available — running without enhanced security")
-
-    def get_optional_api_key() -> None:  # type: ignore[misc]
-        return None
-
-    APIKey = type(None)  # type: ignore[assignment,misc]
-
 
 # ----------------------------------------------
 # Module-level singletons
@@ -82,22 +66,21 @@ _SCAN_EXECUTOR = ThreadPoolExecutor(
 # not part of it in current FastAPI releases.
 router = APIRouter(prefix="/api/v1", tags=["scans"])
 
+# The scans.id column is a 32-bit integer.  A larger value in the URL is
+# refused with 422 here; it would otherwise fail inside the database driver
+# and come back as a 500.
+MAX_SCAN_ID = 2_147_483_647
+
 # Single orchestrator instance shared across all requests
 orchestrator = AnalysisOrchestrator(rules=[])
 
-if SECURITY_ENABLED:  # pragma: no cover
-    _file_validator = FileValidator()
-    _input_sanitizer = InputSanitizer()
+_file_validator = FileValidator()
+_input_sanitizer = InputSanitizer()
 
 
 # ----------------------------------------------
 # Helper utilities
 # ----------------------------------------------
-
-
-def _api_key_dep():
-    """Return the appropriate API-key dependency based on security mode."""
-    return get_optional_api_key if SECURITY_ENABLED else (lambda: None)
 
 
 def _owner_id(api_key: Optional[Any]) -> Optional[int]:
@@ -112,7 +95,7 @@ def _can_read(scan: Scan, api_key: Optional[Any]) -> bool:
 
 def _sanitize_source(source_code: str, contract_name: str) -> tuple[str, str]:
     """
-    Sanitize source code and contract name when security is enabled.
+    Sanitize source code and contract name.
 
     Args:
         source_code: Raw Solidity source code from the request.
@@ -121,9 +104,8 @@ def _sanitize_source(source_code: str, contract_name: str) -> tuple[str, str]:
     Returns:
         Tuple of (sanitized_source_code, sanitized_contract_name).
     """
-    if SECURITY_ENABLED:  # pragma: no cover
-        source_code = _input_sanitizer.sanitize_string(source_code, max_length=500_000)
-        contract_name = _input_sanitizer.sanitize_filename(contract_name)
+    source_code = _input_sanitizer.sanitize_string(source_code, max_length=500_000)
+    contract_name = _input_sanitizer.sanitize_filename(contract_name)
     return source_code, contract_name
 
 
@@ -391,7 +373,7 @@ async def scan_contract(
     request: ScanRequest,
     http_request: Request,
     db: Session = Depends(get_db),
-    api_key: Optional[Any] = Depends(_api_key_dep()),
+    api_key: Optional[Any] = Depends(get_optional_api_key),
 ) -> ScanResponse:
     """
     Analyse a Solidity contract supplied as a JSON body.
@@ -460,13 +442,13 @@ async def scan_contract_file(
     http_request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    api_key: Optional[Any] = Depends(_api_key_dep()),
+    api_key: Optional[Any] = Depends(get_optional_api_key),
 ) -> ScanResponse:
     """
     Analyse a Solidity contract supplied as a file upload (multipart/form-data).
 
-    Validates the uploaded file (size, extension, MIME type when security is
-    enabled), decodes UTF-8 content, then runs the same analysis pipeline as
+    Validates the uploaded file (size, extension, MIME type), decodes UTF-8
+    content, then runs the same analysis pipeline as
     the JSON endpoint.
 
     Rate limits are the per-client limits applied to every endpoint by
@@ -492,9 +474,8 @@ async def scan_contract_file(
     )
 
     try:
-        # ── Baseline validation (always runs, even without security modules) ──
         # BUG-002 fix: reject empty files before any further processing.
-        # BUG-003 fix: enforce .sol extension even when SECURITY_ENABLED=False.
+        # BUG-003 fix: enforce the .sol extension before the file validator runs.
         ext = os.path.splitext(filename)[-1].lower()
         if ext != ".sol":
             raise HTTPException(
@@ -502,11 +483,10 @@ async def scan_contract_file(
                 detail=(f"Invalid file type '{ext}'. Only .sol (Solidity) files are accepted."),
             )
 
-        # Validate via security module if available (adds MIME, size, content checks)
-        if SECURITY_ENABLED:
-            is_valid, error_message = await _file_validator.validate_file(file)
-            if not is_valid:
-                raise HTTPException(status_code=400, detail=error_message)
+        # File name, size, MIME type and content checks
+        is_valid, error_message = await _file_validator.validate_file(file)
+        if not is_valid:
+            raise HTTPException(status_code=400, detail=error_message)
 
         # Read and decode file content
         raw_bytes: bytes = await file.read()
@@ -568,7 +548,7 @@ async def list_scans(
     skip: int = 0,
     limit: int = 10,
     db: Session = Depends(get_db),
-    api_key: Optional[Any] = Depends(_api_key_dep()),
+    api_key: Optional[Any] = Depends(get_optional_api_key),
 ) -> PaginatedScanResponse:
     """
     Return a paginated list of the caller's scans, newest first.
@@ -646,10 +626,10 @@ async def list_scans(
 
 @router.get("/scans/{scan_id}", response_model=ScanResponse, summary="Get scan by ID")
 async def get_scan(
-    scan_id: int,
     http_request: Request,
+    scan_id: int = Path(le=MAX_SCAN_ID),
     db: Session = Depends(get_db),
-    api_key: Optional[Any] = Depends(_api_key_dep()),
+    api_key: Optional[Any] = Depends(get_optional_api_key),
 ) -> ScanResponse:
     """
     Retrieve a single scan record by its database ID.
@@ -668,7 +648,8 @@ async def get_scan(
         ``ScanResponse`` with full scan details and findings.
 
     Raises:
-        HTTPException: 400 for invalid ID; 404 if not found; 500 on error.
+        HTTPException: 400 for an ID below 1; 422 for an ID above the
+            column range; 404 if not found; 500 on error.
     """
     request_id: str = getattr(http_request.state, "request_id", "")
 
@@ -708,66 +689,73 @@ async def get_scan(
 
 
 # ----------------------------------------------
-# Delete endpoint (only registered when security is available)
+# Delete endpoint
 # ----------------------------------------------
-if SECURITY_ENABLED:  # pragma: no cover
 
-    @router.delete("/scans/{scan_id}", summary="Delete a scan (requires API key)")
-    async def delete_scan(
-        scan_id: int,
-        http_request: Request,
-        db: Session = Depends(get_db),
-        api_key: Any = Depends(get_api_key),
-    ) -> Dict[str, str]:
-        """
-        Permanently delete a scan record by ID.
 
-        **Requires the API key that created the scan.**  A scan that belongs
-        to another key, or to no key, is reported as not found.
+@router.delete("/scans/{scan_id}", summary="Delete a scan (requires API key)")
+async def delete_scan(
+    http_request: Request,
+    scan_id: int = Path(le=MAX_SCAN_ID),
+    db: Session = Depends(get_db),
+    api_key: Any = Depends(get_api_key),
+) -> Dict[str, str]:
+    """
+    Permanently delete a scan record by ID.
 
-        Args:
-            scan_id: Primary key of the scan to delete.
-            http_request: FastAPI ``Request`` object.
-            db: Injected database session.
-            api_key: Validated API key (the dependency returns 401 without one).
+    **Requires the API key that created the scan.**  A scan that belongs
+    to another key, or to no key, is reported as not found.
 
-        Returns:
-            Confirmation message dict.
+    Args:
+        scan_id: Primary key of the scan to delete.
+        http_request: FastAPI ``Request`` object.
+        db: Injected database session.
+        api_key: Validated API key (the dependency returns 401 without one).
 
-        Raises:
-            HTTPException: 401 without API key; 404 if not found or not
-                owned by the caller; 500 on error.
-        """
-        request_id: str = getattr(http_request.state, "request_id", "")
+    Returns:
+        Confirmation message dict.
 
-        try:
-            scan: Optional[Scan] = get_by_id(db, Scan, scan_id)
+    Raises:
+        HTTPException: 401 without API key; 400 for an ID below 1; 422 for
+            an ID above the column range; 404 if not found or not owned by
+            the caller; 500 on error.
+    """
+    request_id: str = getattr(http_request.state, "request_id", "")
 
-            if scan is None or scan.api_key_id != _owner_id(api_key):
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Scan with ID {scan_id} was not found.",
-                )
+    if scan_id < 1:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid scan ID '{scan_id}'. ID must be a positive integer.",
+        )
 
-            db.delete(scan)
-            db.commit()
+    try:
+        scan: Optional[Scan] = get_by_id(db, Scan, scan_id)
 
-            _scan_logger.info(
-                "Scan deleted",
-                extra={"request_id": request_id, "scan_id": scan_id},
-            )
-            return {"message": f"Scan {scan_id} deleted successfully."}
-
-        except HTTPException:
-            raise
-        except Exception as exc:
-            log_error_context(
-                _scan_logger,
-                "Failed to delete scan",
-                exc,
-                context={"request_id": request_id, "scan_id": scan_id},
-            )
+        if scan is None or scan.api_key_id != _owner_id(api_key):
             raise HTTPException(
-                status_code=500,
-                detail=f"Failed to delete scan {scan_id}. Please try again later.",
-            ) from exc
+                status_code=404,
+                detail=f"Scan with ID {scan_id} was not found.",
+            )
+
+        db.delete(scan)
+        db.commit()
+
+        _scan_logger.info(
+            "Scan deleted",
+            extra={"request_id": request_id, "scan_id": scan_id},
+        )
+        return {"message": f"Scan {scan_id} deleted successfully."}
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log_error_context(
+            _scan_logger,
+            "Failed to delete scan",
+            exc,
+            context={"request_id": request_id, "scan_id": scan_id},
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to delete scan {scan_id}. Please try again later.",
+        ) from exc

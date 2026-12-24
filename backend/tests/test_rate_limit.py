@@ -790,6 +790,49 @@ class TestRealApplication:
         ]
         assert codes == [401, 401, 401, 429, 429]
 
+    def test_metrics_requests_are_counted(self, real_app_client):
+        """Key guesses against /metrics run into the limit like any other request."""
+        codes = [
+            real_app_client.get(
+                "/metrics", headers={"X-API-Key": f"bsc_{uuid.uuid4().hex}"}
+            ).status_code
+            for _ in range(5)
+        ]
+        assert codes == [401, 401, 401, 429, 429]
+
+    def test_limited_response_carries_cors_and_security_headers(self, real_app_client):
+        """
+        The limiter sits inside the CORS and security header middleware.  A
+        browser client therefore sees the 429 and not a CORS error.
+        """
+        origin = settings.CORS_ORIGINS[0]
+        for _ in range(3):
+            assert real_app_client.get("/api/v1/scans", headers={"Origin": origin}).status_code == 200
+
+        response = real_app_client.get("/api/v1/scans", headers={"Origin": origin})
+
+        assert response.status_code == 429
+        assert response.headers["Access-Control-Allow-Origin"] == origin
+        assert int(response.headers["Retry-After"]) >= 1
+        for header in (
+            "X-Frame-Options",
+            "X-Content-Type-Options",
+            "Referrer-Policy",
+            "Content-Security-Policy",
+            "Permissions-Policy",
+            "X-Request-ID",
+        ):
+            assert header in response.headers, header
+
+    def test_preflight_requests_are_not_counted(self, real_app_client):
+        """The CORS middleware answers a preflight before it reaches the limiter."""
+        origin = settings.CORS_ORIGINS[0]
+        preflight = {"Origin": origin, "Access-Control-Request-Method": "POST"}
+        for _ in range(6):
+            assert real_app_client.options("/api/v1/scan", headers=preflight).status_code == 200
+        codes = [real_app_client.get("/api/v1/scans").status_code for _ in range(4)]
+        assert codes == [200, 200, 200, 429]
+
     def test_host_header_cannot_bypass_the_limit(self, real_app_client):
         codes = [
             real_app_client.get("/api/v1/scans", headers={"Host": "x/health?"}).status_code

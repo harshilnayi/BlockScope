@@ -170,6 +170,11 @@ class Settings(BaseSettings):
     MAX_UPLOAD_SIZE: conint(gt=0) = Field(
         default=5242880, description="Maximum file upload size in bytes"  # 5MB
     )
+    # Upper bound for any request body, multipart overhead included.  It is
+    # enforced while the body is received, before anything is parsed.
+    MAX_REQUEST_BODY_SIZE: conint(gt=0) = Field(
+        default=6291456, description="Maximum request body size in bytes"  # 6MB
+    )
     ALLOWED_EXTENSIONS: List[str] = Field(default=[".sol"], description="Allowed file extensions")
     MAX_FILENAME_LENGTH: conint(gt=0, le=255) = Field(
         default=255, description="Maximum filename length"

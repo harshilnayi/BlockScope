@@ -410,15 +410,20 @@ def setup_security_middleware(app) -> None:
     """
     Setup all security middleware.
 
+    Each ``add_middleware`` call wraps the middleware added before it, so
+    the security headers end up outermost.  They are therefore also set on
+    responses that an inner layer produces itself: CORS preflight answers
+    and, with the limiter added before this function is called, 429s.
+
     Args:
         app: FastAPI application
     """
-    # Add security headers
-    app.add_middleware(SecurityHeadersMiddleware)
+    # CORS
+    setup_cors(app)
 
-    # Add request logging
+    # Request logging
     if settings.LOG_REQUESTS:
         app.add_middleware(RequestLoggingMiddleware)
 
-    # Add CORS
-    setup_cors(app)
+    # Security headers, outermost
+    app.add_middleware(SecurityHeadersMiddleware)

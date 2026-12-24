@@ -28,8 +28,6 @@ from app.routers.scan import (  # noqa: E402
     _build_scan_record,
     _scan_record_to_response,
     _sanitize_source,
-    _api_key_dep,
-    SECURITY_ENABLED,
 )
 from analysis.models import Finding as PydanticFinding, ScanResult  # noqa: E402
 from app.schemas.scan_schema import ScanResponse  # noqa: E402
@@ -198,25 +196,20 @@ class TestScanRecordToResponse:
 
 
 # ══════════════════════════════════════════════════════════════
-# _sanitize_source (no-security path)
+# _sanitize_source
 # ══════════════════════════════════════════════════════════════
 
 class TestSanitizeSource:
 
-    def test_returns_unchanged_without_security(self):
-        if SECURITY_ENABLED:
-            pytest.skip("Security is enabled — this tests the no-security path")
+    def test_plain_input_is_unchanged(self):
         src, name = _sanitize_source("contract A {}", "MyContract")
         assert src == "contract A {}"
         assert name == "MyContract"
 
+    def test_control_characters_are_removed_from_source(self):
+        src, _ = _sanitize_source("contract A {}\x00\x07", "A")
+        assert src == "contract A {}"
 
-# ══════════════════════════════════════════════════════════════
-# _api_key_dep
-# ══════════════════════════════════════════════════════════════
-
-class TestHelperFunctions:
-
-    def test_api_key_dep_returns_callable(self):
-        dep = _api_key_dep()
-        assert callable(dep)
+    def test_contract_name_is_reduced_to_a_base_name(self):
+        _, name = _sanitize_source("contract A {}", "../../etc/<b>passwd")
+        assert name == "bpasswd"
