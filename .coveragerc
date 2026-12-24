@@ -8,8 +8,6 @@ omit =
     */__pycache__/*
     */migrations/*
     */alembic/*
-    analysis/tests/*
-    backend/analysis/tests/*
     backend/cli/*
     cli/*
 
