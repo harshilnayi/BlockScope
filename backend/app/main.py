@@ -251,21 +251,12 @@ async def lifespan(app: FastAPI):
     # -- Shutdown ---------------------------------------------------------
     logger.info("Shutting down %s ...", settings.APP_NAME)
 
-    # Shut down the shared analysis thread pool cleanly so worker threads
-    # are not left dangling when uvicorn exits.
-    try:
-        from analysis.orchestrator import _ANALYSIS_POOL
-        _ANALYSIS_POOL.shutdown(wait=False, cancel_futures=True)
-        logger.info("Analysis thread pool shut down")
-    except Exception as exc:  # pragma: no cover
-        logger.debug("Analysis thread pool shutdown skipped: %s", exc)
-
-    try:
-        from app.routers.scan import _SCAN_EXECUTOR
-        _SCAN_EXECUTOR.shutdown(wait=False, cancel_futures=True)
-        logger.info("Scan thread pool shut down")
-    except Exception as exc:  # pragma: no cover
-        logger.debug("Thread pool shutdown skipped: %s", exc)
+    # The analysis and scan thread pools are module-level and live for the
+    # whole process; the interpreter joins their workers at exit.  They are
+    # deliberately not shut down here: doing so made the app object
+    # single-use, so a second startup in the same process (every test that
+    # opens a TestClient) failed with "cannot schedule new futures after
+    # shutdown".
 
     if SECURITY_ENABLED:  # pragma: no cover
         try:
