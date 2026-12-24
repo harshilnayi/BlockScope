@@ -624,7 +624,7 @@ async def invalidate_cache(
 # Routers
 # ----------------------------------------------
 if _scan_router_available and scan_router is not None:
-    app.include_router(scan_router, prefix="/api/v1", tags=["Scanning"])
+    app.include_router(scan_router, tags=["Scanning"])
     logger.info("Scan router mounted at /api/v1/scan")
 else:  # pragma: no cover
     logger.error("Scan router unavailable — scanning endpoints not registered")

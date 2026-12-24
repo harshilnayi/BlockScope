@@ -5,14 +5,15 @@
 #   pip install -r requirements.txt
 
 # Web framework and server
-fastapi==0.109.0
+fastapi==0.168.4
+starlette==1.11.2               # imported directly for middleware; pinned with FastAPI
 uvicorn[standard]==0.27.0
-python-multipart==0.0.6        # multipart parsing for POST /api/v1/scan/file
+python-multipart==0.0.37       # multipart parsing for POST /api/v1/scan/file
 
 # Settings
-pydantic==2.5.3
+pydantic==2.14.4
 pydantic-settings==2.1.0
-python-dotenv==1.0.0           # .env file loading
+python-dotenv==1.2.4           # .env file loading
 
 # Database
 sqlalchemy==2.0.25
@@ -34,5 +35,5 @@ psutil>=5.9.0                  # memory check in /health/ready
 
 # Command line tools
 click>=8.1,<9                  # backend/cli/main.py
-requests==2.31.0               # scripts/setup_solc.py
+requests==2.34.2               # scripts/setup_solc.py
 httpx==0.26.0                  # backend/scripts/performance_profile.py, test client

@@ -77,7 +77,10 @@ _SCAN_EXECUTOR = ThreadPoolExecutor(
     thread_name_prefix="blockscope-scan",
 )
 
-router = APIRouter(tags=["scans"])
+# The API prefix is set here and not in ``include_router``: request metrics
+# are labelled with ``route.path``, and a prefix given at include time is
+# not part of it in current FastAPI releases.
+router = APIRouter(prefix="/api/v1", tags=["scans"])
 
 # Single orchestrator instance shared across all requests
 orchestrator = AnalysisOrchestrator(rules=[])
