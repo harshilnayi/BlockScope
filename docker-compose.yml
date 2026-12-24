@@ -45,14 +45,16 @@ services:
       dockerfile: docker/Dockerfile.backend.dev
     container_name: blockscope_backend
     restart: unless-stopped
-    env_file:
-      - backend/.env.development
+    # No env_file: everything the backend needs is set here, so the stack
+    # starts from a fresh clone.  backend/ is mounted at /app, so an optional
+    # backend/.env.development is still read by the application; the values
+    # below take precedence over it.
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-blockscope_dev}:${POSTGRES_PASSWORD:-dev_password_change_me}@db:5432/${POSTGRES_DB:-blockscope_dev}
       REDIS_URL: redis://redis:6379/0
       RATE_LIMIT_ENABLED: "True"
-      HOST: 0.0.0.0
-      PORT: 8000
+    # Apply database migrations, then start the API with hot reload.
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
     ports:
       - "8000:8000"
     volumes:
