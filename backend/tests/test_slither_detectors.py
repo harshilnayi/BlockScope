@@ -15,6 +15,7 @@ into a failure.
 """
 
 import os
+import pickle
 import subprocess
 from pathlib import Path
 
@@ -205,3 +206,36 @@ class TestSlitherOnFixtureContracts:
         )
         parsed = SlitherWrapper(timeout=180).parse_contract(str(contract))
         assert parsed.detectors_results == []
+
+    def test_result_larger_than_a_pipe_buffer_comes_back(self, solc, tmp_path):
+        """
+        80 functions that each use tx.origin and write state after a call
+        give two findings each.  The result is larger than 64 KB, which is
+        more than the pipe between the parse process and the server holds.
+        """
+        functions = "".join(
+            f"""
+    function withdraw{index}(uint256 amount) public {{
+        require(tx.origin == owner);
+        (bool ok, ) = msg.sender.call{{value: amount}}("");
+        require(ok);
+        balances[msg.sender] -= amount;
+    }}
+"""
+            for index in range(80)
+        )
+        contract = tmp_path / "Many.sol"
+        contract.write_text(
+            "// SPDX-License-Identifier: MIT\n"
+            "pragma solidity ^0.8.0;\n"
+            "contract Many {\n"
+            "    address owner;\n"
+            "    mapping(address => uint256) balances;\n" + functions + "}\n"
+        )
+
+        parsed = SlitherWrapper(timeout=120).parse_contract(str(contract))
+
+        checks = [result["check"] for result in parsed.detectors_results]
+        assert checks.count("tx-origin") == 80
+        assert len(checks) >= 160
+        assert len(pickle.dumps(parsed)) > 64 * 1024
