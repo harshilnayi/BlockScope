@@ -1,5 +1,5 @@
 # ─── PRODUCTION docker-compose ───
-# ⚠️  DO NOT use default credentials. Set all env vars in .env or a secrets manager.
+# DO NOT use default credentials. Set all env vars in .env or a secrets manager.
 # Not exercised by CI. See "Known limitations" in README.md.
 #
 # Usage:

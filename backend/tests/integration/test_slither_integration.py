@@ -37,7 +37,7 @@ def test_slither_execution_path(client, tmp_path):
         assert isinstance(data["severity_breakdown"], dict)
 
         # Explicitly document which path ran
-        print("✔ Slither available: analysis executed")
+        print("Slither available: analysis executed")
 
     # -------- Slither NOT AVAILABLE path --------
     elif res.status_code == 400:
@@ -47,7 +47,7 @@ def test_slither_execution_path(client, tmp_path):
         assert "detail" in error
         assert "file" not in error["detail"].lower()
 
-        print("⚠ Slither not available: graceful degradation")
+        print("Slither not available: graceful degradation")
 
     # -------- Anything else is a real failure --------
     else:
