@@ -14,10 +14,7 @@ import pytest
 os.environ.setdefault("ENVIRONMENT", "testing")
 os.environ.setdefault("TESTING", "True")
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
-os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production-use-only")
-os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-not-for-production-use-only")
 os.environ.setdefault("LOG_FILE_ENABLED", "False")
-os.environ.setdefault("ADMIN_PASSWORD", "testadmin123")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
@@ -58,7 +55,7 @@ _FAKE = ScanResult(
     vulnerabilities_count=0,
     severity_breakdown={"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0},
     overall_score=100,
-    summary="No vulnerabilities found — SAFE [OK]",
+    summary="No findings",
 )
 
 
@@ -129,20 +126,25 @@ class TestScanRouterErrorPaths:
 class TestRunAnalysisPersistErrors:
 
     def test_db_commit_failure_propagates(self):
-        """If the DB commit fails, a 500 is returned."""
+        """If the DB commit fails, a 500 is returned and the error text is not leaked."""
         mock_db = MagicMock()
         mock_db.add = MagicMock()
         mock_db.commit = MagicMock(side_effect=RuntimeError("commit failed"))
 
-        with patch("app.routers.scan.orchestrator.analyze", return_value=_FAKE), patch(
-            "app.routers.scan.get_db", return_value=iter([mock_db])
-        ):
-            resp = client.post(
-                "/api/v1/scan",
-                json={"source_code": "contract Test {}", "contract_name": "Test"},
-            )
-        # Response may vary but should not be 200
-        assert resp.status_code in (200, 500)
+        def _broken_db():
+            yield mock_db
+
+        app.dependency_overrides[get_db] = _broken_db
+        try:
+            with patch("app.routers.scan.orchestrator.analyze", return_value=_FAKE):
+                resp = client.post(
+                    "/api/v1/scan",
+                    json={"source_code": "contract Test {}", "contract_name": "Test"},
+                )
+        finally:
+            app.dependency_overrides[get_db] = _get_db
+        assert resp.status_code == 500
+        assert "commit failed" not in resp.text
 
 
 # ══════════════════════════════════════════════════════════════
@@ -163,7 +165,8 @@ class TestMainAdditionalCoverage:
         assert "security" in data
 
     def test_info_has_name(self):
-        resp = client.get("/api/v1/info")
+        with patch.object(sys.modules["app.main"].settings, "DEBUG", True):
+            resp = client.get("/api/v1/info")
         assert "name" in resp.json()
 
     def test_multiple_requests_correlation_different_ids(self):

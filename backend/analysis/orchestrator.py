@@ -3,35 +3,20 @@ Analysis Orchestrator — Coordinates all vulnerability detection tools.
 
 This module orchestrates the complete security analysis pipeline:
 
-1. Checks the :class:`~analysis.cache.AnalysisCache` for an existing result.
-2. Runs Slither static analysis via :class:`SlitherWrapper`.
-3. Executes custom vulnerability detection rules (concurrently with Slither).
+1. Runs Slither's detectors via :class:`SlitherWrapper`.  This needs a
+   Solidity compiler; when it is missing or the contract does not compile,
+   the step is logged and skipped.
+2. Executes registered :class:`VulnerabilityRule` objects (none are
+   registered by the API or the CLI today).
+3. Runs the source pattern checks in ``analysis/source_rules.py``.
 4. Aggregates and deduplicates findings.
-5. Calculates security scores.
-6. Returns a comprehensive :class:`~analysis.models.ScanResult`.
+5. Calculates the score.
+6. Returns a :class:`~analysis.models.ScanResult`.
 
-Performance notes:
-  - Identical contracts are served from the in-memory LRU cache (30-min TTL).
-  - Slither analysis and rule detection share a single temp file.
-  - Both passes run through a ``ThreadPoolExecutor`` when multiple CPU cores
-    are available, reducing wall-clock time by ~40–60 % on average hardware.
-
-Two-tier cache architecture
----------------------------
-BlockScope uses **two independent LRU caches** keyed by the same SHA-256
-hash of ``(source_code, contract_name)``:
-
-* **Router cache** (``_analysis_cache`` in ``app/routers/scan.py``):
-  512 entries, 30-min TTL.  Checked *before* the orchestrator is even
-  called.  A hit here means ``orchestrator.analyze()`` is never invoked.
-
-* **Orchestrator cache** (``analysis_cache`` in ``analysis/cache.py``):
-  128-entry default, 30-min TTL.  Only reached on a router cache miss.
-  Provides a defence-in-depth safety net for scan requests that bypass the
-  router (e.g. direct in-process calls from tests or the CLI profiler).
-
-On a **router hit**: analysis is skipped entirely; only a DB insert runs.
-On a **router miss**: Slither runs.
+Notes:
+  - Slither analysis and rule detection share a single temp file and run
+    on a shared ``ThreadPoolExecutor``.
+  - Result caching is done by the scan router, not here.
 """
 
 import logging
@@ -74,6 +59,12 @@ _SEVERITY_WEIGHTS: Dict[str, int] = {
     "low": 1,
     "info": 0,
 }
+
+# Appended to the summary when Slither produced no result for a scan: it is
+# not installed, there is no matching compiler, the contract does not
+# compile, or the run timed out.  Without it a caller cannot tell a contract
+# that Slither found nothing in from one that Slither never analysed.
+SLITHER_DID_NOT_RUN = "Slither did not run; pattern checks only"
 
 # Slither impact → internal severity mapping
 _SLITHER_IMPACT_MAP: Dict[str, str] = {
@@ -121,14 +112,12 @@ class AnalysisOrchestrator:
 
         Steps:
 
-        1. Check the analysis cache — return immediately on hit.
-        2. Write a single shared temp file for both Slither and rule passes.
-        3. Run Slither and custom rules concurrently via a thread pool.
-        4. Run lightweight source-based rules (no compiler dependency).
-        5. Deduplicates findings.
-        6. Calculates severity breakdown and security score.
-        7. Generates a human-readable summary.
-        8. Stores the result in the cache and returns a :class:`ScanResult`.
+        1. Write a single shared temp file for both Slither and rule passes.
+        2. Run Slither and custom rules concurrently via a thread pool.
+        3. Run lightweight source-based rules (no compiler dependency).
+        4. Deduplicate findings.
+        5. Calculate severity breakdown and security score.
+        6. Generate a human-readable summary and return a :class:`ScanResult`.
 
         Args:
             request: ``ScanRequest`` containing source code and metadata.
@@ -141,11 +130,10 @@ class AnalysisOrchestrator:
             extra={"file_path": request.file_path, "contract_name": request.contract_name},
         )
 
-
-
-        # -- 2. Write shared temp file ------------------------------------
+        # -- 1. Write shared temp file ------------------------------------
         tmp_file_path: Optional[str] = None
         slither_findings: List[PydanticFinding] = []
+        slither_ran = False
         rule_findings: List[PydanticFinding] = []
 
         try:
@@ -155,9 +143,9 @@ class AnalysisOrchestrator:
                 tmp_file.write(request.source_code)
                 tmp_file_path = tmp_file.name
 
-            # -- 3. Concurrent analysis -----------------------------------
+            # -- 2. Concurrent analysis -----------------------------------
             future_slither = _ANALYSIS_POOL.submit(
-                self._run_slither_analysis_from_file,
+                self._slither_pass,
                 tmp_file_path,
             )
             future_rules = _ANALYSIS_POOL.submit(
@@ -170,7 +158,7 @@ class AnalysisOrchestrator:
                 try:
                     result_findings = future.result()
                     if future is future_slither:
-                        slither_findings = result_findings
+                        slither_findings, slither_ran = result_findings
                         logger.info(
                             "Slither scan complete",
                             extra={"finding_count": len(slither_findings)},
@@ -190,20 +178,22 @@ class AnalysisOrchestrator:
         finally:
             _remove_temp_file(tmp_file_path)
 
-        # -- 4. Source-based rules (no compiler required) -----------------
+        # -- 3. Source-based rules (no compiler required) -----------------
         source_rule_findings = self._run_source_rule_analysis(request)
         logger.info(
             "Source rule scan complete",
             extra={"finding_count": len(source_rule_findings)},
         )
 
-        # -- 5-7. Aggregate, score, summarise -----------------------------
+        # -- 4-6. Aggregate, score, summarise -----------------------------
         all_findings = self._merge_and_deduplicate(
             slither_findings, rule_findings + source_rule_findings
         )
         severity_breakdown = self._calculate_severity_breakdown(all_findings)
         overall_score = self._calculate_score(all_findings)
         summary = self._generate_summary(severity_breakdown, overall_score)
+        if not slither_ran:
+            summary = f"{summary} ({SLITHER_DID_NOT_RUN})"
         contract_name = request.contract_name or self._extract_contract_name(request.source_code)
 
         result = ScanResult(
@@ -216,8 +206,6 @@ class AnalysisOrchestrator:
             summary=summary,
             timestamp=datetime.now(timezone.utc),
         )
-
-
 
         logger.info(
             "Analysis complete",
@@ -249,24 +237,40 @@ class AnalysisOrchestrator:
         Returns:
             List of :class:`PydanticFinding` from Slither detectors.
         """
+        return self._slither_pass(tmp_file_path)[0]
+
+    def _slither_pass(self, tmp_file_path: str) -> Tuple[List[PydanticFinding], bool]:
+        """
+        Run Slither and report whether it produced a result.
+
+        Returns:
+            The findings, and ``True`` if Slither compiled the contract and
+            its detectors ran.  ``False`` means there is no Slither result
+            for this contract, which is different from "no findings".
+        """
         if not self.slither_wrapper.available:
             logger.warning("Slither not available — skipping static analysis")
-            return []
+            return [], False
 
         findings: List[PydanticFinding] = []
+        ran = False
         try:
             slither_obj = self.slither_wrapper.parse_contract(tmp_file_path)
             if slither_obj and hasattr(slither_obj, "detectors_results"):
                 for detector_result in slither_obj.detectors_results:
                     finding = self._convert_slither_finding(detector_result)
                     if finding:
+                        finding.description = _hide_temp_path(
+                            finding.description, tmp_file_path
+                        )
                         findings.append(finding)
+            ran = bool(slither_obj)
         except Exception as exc:
             logger.warning(
                 "Slither analysis failed — continuing without static findings",
                 exc_info=exc,
             )
-        return findings
+        return findings, ran
 
     def _run_rule_analysis_from_file(
         self, tmp_file_path: str, request: ScanRequest
@@ -498,7 +502,8 @@ class AnalysisOrchestrator:
 
         Returns:
             String such as ``"2 critical, 1 high — UNSAFE [FAIL]"``, or
-            ``"No vulnerabilities found — SAFE [OK]"`` when clean.
+            ``"No findings"`` when nothing matched.  "No findings" is a
+            statement about the checks that ran, not about the contract.
         """
         parts: List[str] = []
         for level in ("critical", "high", "medium", "low"):
@@ -507,7 +512,7 @@ class AnalysisOrchestrator:
                 parts.append(f"{count} {level}")
 
         if not parts:
-            return "No vulnerabilities found — SAFE [OK]"
+            return "No findings"
 
         if score >= 80:
             status = "GOOD [OK]"
@@ -551,6 +556,20 @@ class AnalysisOrchestrator:
 # ----------------------------------------------
 # Module-level utilities
 # ----------------------------------------------
+
+
+def _hide_temp_path(text: str, tmp_file_path: str) -> str:
+    """
+    Replace references to the server-side temp file in a Slither message.
+
+    Slither descriptions name the analysed file (``../tmp/tmpab12.sol#5-9``).
+    That path is an implementation detail of the server, so it is replaced
+    with a fixed name before the text is returned to the caller.
+    """
+    basename = os.path.basename(tmp_file_path)
+    if not basename:
+        return text
+    return re.sub(r"[^\s()]*" + re.escape(basename), "contract.sol", text)
 
 
 def _remove_temp_file(path: Optional[str]) -> None:

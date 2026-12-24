@@ -16,11 +16,7 @@ import pytest
 os.environ.setdefault("ENVIRONMENT", "testing")
 os.environ.setdefault("TESTING", "True")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_main.db")
-os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production-use-only")
-os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-not-for-production-use-only")
-os.environ.setdefault("RATE_LIMIT_ENABLED", "False")
 os.environ.setdefault("LOG_FILE_ENABLED", "False")
-os.environ.setdefault("ADMIN_PASSWORD", "testadmin123")
 os.environ.setdefault("DEBUG", "True")  # Enable debug routes
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -117,6 +113,12 @@ class TestRootEndpoint:
 # ══════════════════════════════════════════════════════════════
 
 class TestApiInfo:
+    """/api/v1/info is an operational endpoint: open in debug, key-gated otherwise."""
+
+    @pytest.fixture(autouse=True)
+    def _debug_mode(self):
+        with patch.object(sys.modules["app.main"].settings, "DEBUG", True):
+            yield
 
     def test_returns_200(self):
         assert client.get("/api/v1/info").status_code == 200
@@ -127,6 +129,17 @@ class TestApiInfo:
     def test_has_environment(self):
         data = client.get("/api/v1/info").json()
         assert "environment" in data
+
+
+class TestOperationalEndpointsRequireKey:
+    """Outside debug mode the operational endpoints refuse requests without a key."""
+
+    @pytest.mark.parametrize("path", ["/api/v1/info", "/api/v1/performance", "/metrics"])
+    def test_get_without_key_is_401(self, path):
+        with patch.object(sys.modules["app.main"].settings, "DEBUG", False):
+            resp = client.get(path)
+        assert resp.status_code == 401
+        assert resp.headers.get("www-authenticate") == "ApiKey"
 
 
 class TestCacheInvalidationEndpoint:
@@ -141,6 +154,17 @@ class TestCacheInvalidationEndpoint:
         with patch.object(sys.modules["app.main"].settings, "DEBUG", False):
             resp = client.post("/api/v1/cache/invalidate")
         assert resp.status_code == 401
+
+    def test_failure_is_reported_without_exception_text(self):
+        from analysis.cache import analysis_cache
+
+        with patch.object(sys.modules["app.main"].settings, "DEBUG", True), patch.object(
+            analysis_cache, "clear", side_effect=RuntimeError("redis://cache.internal:6379 refused")
+        ):
+            resp = client.post("/api/v1/cache/invalidate")
+        assert resp.status_code == 500
+        assert "cache.internal" not in resp.text
+        assert resp.json() == {"detail": "Cache invalidation failed."}
 
 
 # ══════════════════════════════════════════════════════════════

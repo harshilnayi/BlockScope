@@ -1,0 +1,4 @@
+# The Lighthouse report is a generated artefact. Without this, its 588 KB of
+# HTML makes GitHub label the repository as an HTML project.
+frontend/docs/lighthouse-report.report.html linguist-generated=true
+frontend/docs/lighthouse-report.report.json linguist-generated=true

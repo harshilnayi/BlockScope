@@ -12,10 +12,9 @@ backend/
 │   ├── script.py.mako       # Template for new migrations
 │   └── versions/
 │       ├── 0001_baseline_create_tables.py
-│       └── 0002_add_indexes.py
+│       ├── 0002_add_indexes.py
+│       └── 0003_api_keys_and_scan_owner.py
 ```
-
-> **Note:** `backend/migrations/` is deprecated. All new work goes in `backend/alembic/`.
 
 ## Prerequisites
 
@@ -119,4 +118,4 @@ alembic stamp head  # Reset to latest
 ### Model not detected by --autogenerate
 
 Ensure the model is imported in `app/models/__init__.py`. Alembic's `env.py`
-does `from app.models import *` to register all models with the mapper.
+imports that package, which registers every model listed there.

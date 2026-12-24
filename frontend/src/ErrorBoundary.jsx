@@ -25,7 +25,7 @@ class ErrorBoundary extends React.Component {
         <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-slate-900 to-blue-900 px-6">
           <div className="bg-white rounded-2xl shadow-2xl p-10 max-w-lg text-center">
             <h2 className="text-2xl font-black text-red-600 mb-4">
-              🚨 Something went wrong
+              Something went wrong
             </h2>
 
             <p className="text-gray-700 mb-6">

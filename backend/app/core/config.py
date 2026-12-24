@@ -3,27 +3,24 @@ BlockScope Configuration Module
 Handles all environment variables with validation using Pydantic Settings
 """
 
+import ipaddress
 import os
-import secrets
 from functools import lru_cache
 from typing import List, Optional
 
-from pydantic import EmailStr, Field, HttpUrl, PostgresDsn, RedisDsn, conint, constr, validator
+from pydantic import Field, RedisDsn, conint, validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     """
     Application settings with environment variable validation.
-    All settings are loaded from environment variables.
-    """
 
-    API_TITLE: str = Field(default="BlockScope API", description="OpenAPI title")
-    API_DESCRIPTION: str = Field(
-        default="Smart Contract Vulnerability Scanner with Security Features",
-        description="OpenAPI description",
-    )
-    API_VERSION: str = Field(default="1.0.0", description="OpenAPI version")
+    Values come from environment variables, then from ``.env.development``
+    and ``.env`` in the working directory.  Only ``DATABASE_URL`` is
+    required.  Every field here is read somewhere in the application;
+    unknown variables are ignored.
+    """
 
     # ==================== Application Settings ====================
     APP_NAME: str = Field(default="BlockScope", description="Application name")
@@ -53,10 +50,9 @@ class Settings(BaseSettings):
         return v.upper()
 
     # ==================== Server Configuration ====================
-    HOST: str = Field(default="0.0.0.0", description="Server host")
+    # Loopback by default.  The Docker images pass --host 0.0.0.0 to uvicorn.
+    HOST: str = Field(default="127.0.0.1", description="Server host")
     PORT: conint(gt=0, lt=65536) = Field(default=8000, description="Server port")
-    WORKERS: conint(gt=0) = Field(default=4, description="Number of worker processes")
-    RELOAD: bool = Field(default=False, description="Auto-reload on code changes")
 
     # ==================== Database Configuration ====================
     DATABASE_URL: str = Field(..., description="Database connection string")  # Required field
@@ -86,50 +82,10 @@ class Settings(BaseSettings):
     REDIS_SOCKET_TIMEOUT: conint(gt=0) = Field(default=5, description="Socket timeout")
     REDIS_SOCKET_CONNECT_TIMEOUT: conint(gt=0) = Field(default=5, description="Connection timeout")
 
-    # ==================== Security Configuration ====================
-    SECRET_KEY: constr(min_length=32) = Field(
-        ..., description="Secret key for signing tokens"  # Required field
-    )
-    JWT_SECRET_KEY: constr(min_length=32) = Field(
-        ..., description="JWT secret key"  # Required field
-    )
-    JWT_ALGORITHM: str = Field(default="HS256", description="JWT algorithm")
-    JWT_ACCESS_TOKEN_EXPIRE_MINUTES: conint(gt=0) = Field(
-        default=60, description="Access token expiration in minutes"
-    )
-    JWT_REFRESH_TOKEN_EXPIRE_DAYS: conint(gt=0) = Field(
-        default=30, description="Refresh token expiration in days"
-    )
-
-    @validator("SECRET_KEY", "JWT_SECRET_KEY")
-    def validate_secret_keys(cls, v):
-        """Ensure secret keys are strong"""
-        if v in [
-            "changeme",
-            "secret",
-            "password",
-            "dev_secret_key_DO_NOT_USE_IN_PRODUCTION_abc123xyz789",
-        ]:
-            raise ValueError("Please change the default secret key to a secure random value")
-        if len(v) < 32:
-            raise ValueError("Secret key must be at least 32 characters long")
-        return v
-
-    @validator("JWT_ALGORITHM")
-    def validate_jwt_algorithm(cls, v):
-        """Ensure JWT algorithm is secure"""
-        allowed = ["HS256", "HS384", "HS512", "RS256", "RS384", "RS512"]
-        if v not in allowed:
-            raise ValueError(f"JWT_ALGORITHM must be one of {allowed}")
-        return v
-
-    # API Key Configuration
+    # ==================== API Key Configuration ====================
     API_KEY_HEADER_NAME: str = Field(default="X-API-Key", description="API key header name")
     API_KEY_LENGTH: conint(ge=16, le=64) = Field(default=32, description="API key length")
     API_KEY_PREFIX: str = Field(default="bsc_", description="API key prefix")
-
-    # Password hashing
-    BCRYPT_ROUNDS: conint(ge=10, le=16) = Field(default=12, description="BCrypt hashing rounds")
 
     # ==================== CORS Configuration ====================
     CORS_ORIGINS: List[str] = Field(
@@ -183,12 +139,43 @@ class Settings(BaseSettings):
     )
     RATE_LIMIT_BURST: conint(ge=0) = Field(default=10, description="Burst allowance")
 
+    # Reverse proxies whose X-Forwarded-For header is honoured when resolving
+    # the client address.  Empty (the default) means the header is ignored
+    # and the TCP peer address is used.
+    TRUSTED_PROXIES: List[str] = Field(
+        default=[],
+        description="IP addresses or CIDR ranges of trusted reverse proxies (JSON array)",
+    )
+
+    @validator("TRUSTED_PROXIES", pre=True)
+    def parse_trusted_proxies(cls, v):
+        """Accept a comma-separated string as well as a list."""
+        if isinstance(v, str):
+            return [item.strip() for item in v.split(",") if item.strip()]
+        return v
+
+    @validator("TRUSTED_PROXIES")
+    def validate_trusted_proxies(cls, v):
+        """Reject entries that are not an IP address or CIDR range."""
+        for entry in v:
+            try:
+                ipaddress.ip_network(entry, strict=False)
+            except ValueError as exc:
+                raise ValueError(
+                    f"TRUSTED_PROXIES entry {entry!r} is not an IP address or CIDR range"
+                ) from exc
+        return v
+
     # ==================== File Upload Configuration ====================
     MAX_UPLOAD_SIZE: conint(gt=0) = Field(
         default=5242880, description="Maximum file upload size in bytes"  # 5MB
     )
+    # Upper bound for any request body, multipart overhead included.  It is
+    # enforced while the body is received, before anything is parsed.
+    MAX_REQUEST_BODY_SIZE: conint(gt=0) = Field(
+        default=6291456, description="Maximum request body size in bytes"  # 6MB
+    )
     ALLOWED_EXTENSIONS: List[str] = Field(default=[".sol"], description="Allowed file extensions")
-    UPLOAD_FOLDER: str = Field(default="/tmp/blockscope_uploads", description="Upload folder path")
     MAX_FILENAME_LENGTH: conint(gt=0, le=255) = Field(
         default=255, description="Maximum filename length"
     )
@@ -210,127 +197,32 @@ class Settings(BaseSettings):
             validated.append(ext.lower())
         return validated
 
-    # ==================== Slither Configuration ====================
-    SLITHER_TIMEOUT: conint(gt=0) = Field(
-        default=300, description="Slither analysis timeout in seconds"
-    )
-    SLITHER_MAX_CONCURRENT: conint(gt=0) = Field(
-        default=3, description="Maximum concurrent Slither analyses"
-    )
-    SLITHER_PATH: str = Field(default="slither", description="Path to Slither binary")
-    SOLC_VERSION: str = Field(default="0.8.20", description="Default Solidity compiler version")
-
-    # ==================== Analysis Configuration ====================
-    CRITICAL_WEIGHT: conint(ge=0) = Field(default=100, description="Critical issue weight")
-    HIGH_WEIGHT: conint(ge=0) = Field(default=50, description="High issue weight")
-    MEDIUM_WEIGHT: conint(ge=0) = Field(default=20, description="Medium issue weight")
-    LOW_WEIGHT: conint(ge=0) = Field(default=5, description="Low issue weight")
-
-    # Caching
+    # ==================== Analysis ====================
+    # The Slither wrapper reads SLITHER_TIMEOUT, SLITHER_MAX_CONCURRENT and
+    # SLITHER_PARSE_CACHE_SIZE directly from the process environment (see
+    # analysis/slither_wrapper.py); they are not settings of this class.
     CACHE_SCAN_RESULTS: bool = Field(default=True, description="Enable result caching")
-    CACHE_TTL: conint(gt=0) = Field(default=86400, description="Cache TTL in seconds")
-    CACHE_PREFIX: str = Field(default="scan:", description="Cache key prefix")
 
-    # ==================== Email Configuration ====================
-    SMTP_ENABLED: bool = Field(default=False, description="Enable SMTP")
-    SMTP_HOST: Optional[str] = Field(default=None, description="SMTP host")
-    SMTP_PORT: Optional[conint(gt=0, lt=65536)] = Field(default=587, description="SMTP port")
-    SMTP_USER: Optional[str] = Field(default=None, description="SMTP username")
-    SMTP_PASSWORD: Optional[str] = Field(default=None, description="SMTP password")
-    SMTP_FROM_EMAIL: Optional[EmailStr] = Field(default=None, description="From email address")
-    SMTP_FROM_NAME: Optional[str] = Field(default="BlockScope", description="From name")
-    SMTP_TLS: bool = Field(default=True, description="Use TLS")
-    SMTP_SSL: bool = Field(default=False, description="Use SSL")
-
-    @validator("SMTP_FROM_EMAIL")
-    def validate_smtp_config(cls, v, values):
-        """If SMTP is enabled, ensure required fields are set"""
-        if values.get("SMTP_ENABLED"):
-            if not all([values.get("SMTP_HOST"), values.get("SMTP_USER"), v]):
-                raise ValueError(
-                    "SMTP_HOST, SMTP_USER, and SMTP_FROM_EMAIL required when SMTP_ENABLED=True"
-                )
-        return v
-
-    # ==================== Monitoring & Logging ====================
-    SENTRY_DSN: Optional[str] = Field(default=None, description="Sentry DSN")
-    SENTRY_TRACES_SAMPLE_RATE: float = Field(
-        default=0.1, ge=0.0, le=1.0, description="Sentry traces sample rate"
-    )
-    SENTRY_ENVIRONMENT: str = Field(default="development", description="Sentry environment")
-
-    # Logging
+    # ==================== Logging ====================
     LOG_FILE_ENABLED: bool = Field(default=True, description="Enable log file")
-    LOG_FILE_PATH: str = Field(default="/var/log/blockscope/app.log", description="Log file path")
     LOG_FILE_MAX_BYTES: conint(gt=0) = Field(default=10485760, description="Max log file size")
     LOG_FILE_BACKUP_COUNT: conint(ge=0) = Field(default=5, description="Number of backup logs")
     LOG_JSON_FORMAT: bool = Field(default=True, description="Use JSON log format")
     LOG_REQUESTS: bool = Field(default=True, description="Log HTTP requests")
-    LOG_RESPONSES: bool = Field(default=False, description="Log HTTP responses")
-    LOG_REQUEST_BODY: bool = Field(default=False, description="Log request bodies")
 
     # ==================== Performance Configuration ====================
     GZIP_MINIMUM_SIZE: conint(ge=0) = Field(
         default=1000, description="Minimum response size to compress"
     )
-    GZIP_COMPRESSION_LEVEL: conint(ge=1, le=9) = Field(
-        default=6, description="GZIP compression level"
-    )
     DB_STATEMENT_TIMEOUT: conint(gt=0) = Field(
         default=30000, description="Database statement timeout in milliseconds"
     )
 
-    # ==================== Background Tasks (Celery) ====================
-    CELERY_BROKER_URL: Optional[str] = Field(default=None, description="Celery broker URL")
-    CELERY_RESULT_BACKEND: Optional[str] = Field(default=None, description="Celery result backend")
-    CELERY_TASK_TRACK_STARTED: bool = Field(default=True, description="Track task start")
-    CELERY_TASK_TIME_LIMIT: conint(gt=0) = Field(
-        default=600, description="Task time limit in seconds"
-    )
-    CELERY_TASK_SOFT_TIME_LIMIT: conint(gt=0) = Field(
-        default=540, description="Task soft time limit in seconds"
-    )
-
     # ==================== Feature Flags ====================
-    ENABLE_REGISTRATION: bool = Field(default=True, description="Enable user registration")
-    ENABLE_SOCIAL_LOGIN: bool = Field(default=False, description="Enable social login")
-    ENABLE_EMAIL_VERIFICATION: bool = Field(default=False, description="Enable email verification")
-    ENABLE_TWO_FACTOR_AUTH: bool = Field(default=False, description="Enable 2FA")
     ENABLE_API_DOCS: bool = Field(default=True, description="Enable API documentation")
-    ENABLE_METRICS: bool = Field(default=True, description="Enable Prometheus metrics")
-
-    # ==================== Admin Configuration ====================
-    ADMIN_EMAIL: EmailStr = Field(default="admin@blockscope.io", description="Admin email address")
-    ADMIN_USERNAME: str = Field(default="admin", description="Admin username")
-    ADMIN_PASSWORD: constr(min_length=8) = Field(default="changeme", description="Admin password")
-
-    @validator("ADMIN_PASSWORD")
-    def validate_admin_password(cls, v, values):
-        """Warn about weak admin password in production"""
-        if values.get("ENVIRONMENT") == "production":
-            if v in ["admin", "password", "changeme", "admin123"]:
-                raise ValueError("ADMIN_PASSWORD must be changed from default in production!")
-        return v
-
-    # ==================== External Services ====================
-    ETH_RPC_URL: Optional[HttpUrl] = Field(default=None, description="Ethereum RPC URL")
-    POLYGON_RPC_URL: Optional[HttpUrl] = Field(default=None, description="Polygon RPC URL")
-    BSC_RPC_URL: Optional[HttpUrl] = Field(default=None, description="BSC RPC URL")
-
-    # Analytics
-    GOOGLE_ANALYTICS_ID: Optional[str] = Field(default=None, description="Google Analytics ID")
-    MIXPANEL_TOKEN: Optional[str] = Field(default=None, description="Mixpanel token")
-
-    # ==================== Development Tools ====================
-    AUTO_RELOAD: bool = Field(default=False, description="Auto-reload on changes")
-    ENABLE_PROFILER: bool = Field(default=False, description="Enable profiler")
-    PROFILER_OUTPUT_DIR: str = Field(
-        default="/tmp/blockscope_profiles", description="Profiler output directory"
-    )
 
     # ==================== Testing ====================
     TESTING: bool = Field(default=False, description="Testing mode")
-    TEST_DATABASE_URL: Optional[PostgresDsn] = Field(default=None, description="Test database URL")
 
     # ==================== Settings Config ====================
     model_config = SettingsConfigDict(
@@ -358,18 +250,9 @@ class Settings(BaseSettings):
         return str(self.DATABASE_URL)
 
     @property
-    def database_url_async(self) -> str:
-        """Get async database URL"""
-        return str(self.DATABASE_URL).replace("postgresql://", "postgresql+asyncpg://")
-
-    @property
     def redis_url_str(self) -> str:
         """Get Redis URL as string"""
         return str(self.REDIS_URL)
-
-    def generate_secret_key(self) -> str:
-        """Generate a secure secret key"""
-        return secrets.token_urlsafe(64)
 
     def validate_all(self) -> None:
         """Perform additional validation checks"""
@@ -402,7 +285,7 @@ def get_settings() -> Settings:
     except Exception as e:
         print(f"Configuration Error: {str(e)}")
         print("\nPlease check your environment variables.")
-        print("Required variables: DATABASE_URL, SECRET_KEY, JWT_SECRET_KEY")
+        print("Required variable: DATABASE_URL")
         print(f"\nCurrent ENVIRONMENT: {os.getenv('ENVIRONMENT', 'unknown')}")
         raise
 
@@ -412,19 +295,6 @@ settings = get_settings()
 
 
 # ==================== Helper Functions ====================
-
-
-def generate_secure_key(length: int = 64) -> str:
-    """
-    Generate a secure random key.
-
-    Args:
-        length: Length of the key
-
-    Returns:
-        str: Secure random key
-    """
-    return secrets.token_urlsafe(length)
 
 
 def print_config_summary():

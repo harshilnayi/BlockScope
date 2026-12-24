@@ -1,6 +1,8 @@
 """
 BlockScope API - Main Application
-Secure, production-ready FastAPI application with comprehensive security features
+
+Builds the FastAPI app: request-ID and logging middleware, security headers,
+CORS, rate limiting, Prometheus metrics, system endpoints and the scan router.
 """
 
 import logging
@@ -12,10 +14,10 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from prometheus_client import generate_latest
+from starlette.middleware.body_limit import RequestBodyLimitMiddleware
 
 # Add parent directory to path for imports
 sys.path.append(str(Path(__file__).parent.parent))
@@ -26,7 +28,7 @@ from app.metrics import (
     REQUEST_COUNT,
     REQUEST_LATENCY,
     ACTIVE_REQUESTS,
-    active_authenticated_requests,
+    requests_with_api_key_header,
     CACHE_HITS,
     CACHE_MISSES,
     APP_UPTIME,
@@ -34,48 +36,17 @@ from app.metrics import (
 )
 from app.routers.health import router as health_router
 
-try:
-    from app.core.auth import APIKey, get_optional_api_key
-except ImportError:  # pragma: no cover
-    APIKey = type(None)  # type: ignore[assignment,misc]
-
-    def get_optional_api_key() -> None:  # type: ignore[misc]
-        return None
+# Settings, authentication, rate limiting, the security middleware and the
+# scan router are imported without a fallback.  If one of them cannot be
+# imported the application does not start, instead of starting without it.
+from app.core.auth import require_operator_key
+from app.core.config import settings
+from app.core.rate_limit import RateLimitMiddleware
+from app.core.security import setup_security_middleware
+from app.routers.scan import router as scan_router
 
 # Setup logging
 setup_logging()
-
-# ----------------------------------------------
-# Settings (with graceful fallback)
-# ----------------------------------------------
-try:
-    from app.core.config import settings
-    SECURITY_ENABLED = True
-except ImportError:
-    # Fallback settings if core.config not available yet
-    class Settings:
-        APP_NAME = "BlockScope API"
-        APP_VERSION = "0.1.0"
-        DEBUG = True
-        ENABLE_API_DOCS = True
-        CORS_ORIGINS = ["http://localhost:5173", "http://localhost:3000"]
-        RATE_LIMIT_ENABLED = False
-        LOG_REQUESTS = True
-
-    settings = Settings()
-    SECURITY_ENABLED = False
-    print("⚠️  Running without security modules. Run setup to enable full security.")
-
-# ----------------------------------------------
-# Routers
-# ----------------------------------------------
-try:
-    from app.routers.scan import router as scan_router
-    _scan_router_available = True
-except ImportError:
-    print("Scan router not found. Please ensure app/routers/scan.py exists.")
-    scan_router = None
-    _scan_router_available = False
 
 # ----------------------------------------------
 # Middleware definitions
@@ -208,31 +179,30 @@ async def lifespan(app: FastAPI):
 
     health.startup_complete = True
 
-    if settings.DEBUG and SECURITY_ENABLED:  # pragma: no cover
+    if settings.DEBUG:  # pragma: no cover
         try:
-            from app.core.settings import print_config_summary  # type: ignore[attr-defined]
+            from app.core.config import print_config_summary
             print_config_summary()
         except Exception:
             pass
 
     # Redis (caching + rate limiting)
-    if SECURITY_ENABLED:  # pragma: no cover
-        try:
-            from app.core.redis import redis_manager
+    try:
+        from app.core.redis import redis_manager
 
-            await redis_manager.connect(
-                url=settings.redis_url_str,
-                password=settings.REDIS_PASSWORD,
-                max_connections=settings.REDIS_MAX_CONNECTIONS,
-                socket_timeout=settings.REDIS_SOCKET_TIMEOUT,
-                socket_connect_timeout=settings.REDIS_SOCKET_CONNECT_TIMEOUT,
-            )
-            if redis_manager.is_available:
-                logger.info("Redis connected (caching + rate limiting)")
-            else:
-                logger.warning("Redis unavailable — caching and rate limiting degraded")
-        except Exception as exc:
-            logger.warning("Redis setup failed — degrading gracefully: %s", exc)
+        await redis_manager.connect(
+            url=settings.redis_url_str,
+            password=settings.REDIS_PASSWORD,
+            max_connections=settings.REDIS_MAX_CONNECTIONS,
+            socket_timeout=settings.REDIS_SOCKET_TIMEOUT,
+            socket_connect_timeout=settings.REDIS_SOCKET_CONNECT_TIMEOUT,
+        )
+        if redis_manager.is_available:
+            logger.info("Redis connected (caching + rate limiting)")
+        else:
+            logger.warning("Redis unavailable — caching and rate limiting degraded")
+    except Exception as exc:  # pragma: no cover
+        logger.warning("Redis setup failed — degrading gracefully: %s", exc)
 
     # Database connectivity
     try:
@@ -251,28 +221,18 @@ async def lifespan(app: FastAPI):
     # -- Shutdown ---------------------------------------------------------
     logger.info("Shutting down %s ...", settings.APP_NAME)
 
-    # Shut down the shared analysis thread pool cleanly so worker threads
-    # are not left dangling when uvicorn exits.
-    try:
-        from analysis.orchestrator import _ANALYSIS_POOL
-        _ANALYSIS_POOL.shutdown(wait=False, cancel_futures=True)
-        logger.info("Analysis thread pool shut down")
-    except Exception as exc:  # pragma: no cover
-        logger.debug("Analysis thread pool shutdown skipped: %s", exc)
+    # The analysis and scan thread pools are module-level and live for the
+    # whole process; the interpreter joins their workers at exit.  They are
+    # deliberately not shut down here: doing so made the app object
+    # single-use, so a second startup in the same process (every test that
+    # opens a TestClient) failed with "cannot schedule new futures after
+    # shutdown".
 
     try:
-        from app.routers.scan import _SCAN_EXECUTOR
-        _SCAN_EXECUTOR.shutdown(wait=False, cancel_futures=True)
-        logger.info("Scan thread pool shut down")
-    except Exception as exc:  # pragma: no cover
-        logger.debug("Thread pool shutdown skipped: %s", exc)
-
-    if SECURITY_ENABLED:  # pragma: no cover
-        try:
-            from app.core.redis import redis_manager
-            await redis_manager.disconnect()
-        except Exception:
-            pass
+        from app.core.redis import redis_manager
+        await redis_manager.disconnect()
+    except Exception:  # pragma: no cover
+        pass
 
     logger.info("Application shutdown complete")
 
@@ -283,70 +243,53 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title=settings.APP_NAME,
     description=(
-        "BlockScope — Smart Contract Vulnerability Scanner. "
-        "Detects reentrancy, integer overflows, access control issues and more."
+        "BlockScope scans Solidity source code. Findings come from Slither's "
+        "detectors when a Solidity compiler is installed, and from five "
+        "source pattern checks (reentrancy, tx.origin, selfdestruct, "
+        "delegatecall, unchecked low-level calls)."
     ),
     version=settings.APP_VERSION,
+    # ENABLE_API_DOCS=False removes the schema as well as the two viewers.
     docs_url="/docs" if settings.ENABLE_API_DOCS else None,
     redoc_url="/redoc" if settings.ENABLE_API_DOCS else None,
+    openapi_url="/openapi.json" if settings.ENABLE_API_DOCS else None,
     lifespan=lifespan,
 )
 
 app.include_router(health_router)
 
 # ----------------------------------------------
-# Middleware stack  (order matters — added last runs first)
+# Middleware stack
 # ----------------------------------------------
+# add_middleware() puts each new middleware around the ones added before it,
+# so the list below reads from the innermost layer to the outermost.
 
-# 0. GZip compression — smallest-first: responses >= configured threshold are compressed
+# 1. Request body limit, closest to the routes.  A body larger than
+#    MAX_REQUEST_BODY_SIZE is refused with 413 while it is received, with or
+#    without a Content-Length header, before the JSON or multipart parser
+#    sees it.
+app.add_middleware(RequestBodyLimitMiddleware, max_body_size=settings.MAX_REQUEST_BODY_SIZE)
+
+# 2. Rate limiting.  It sits inside the CORS and security header middleware
+#    so that a 429 response carries the same headers as any other response;
+#    a browser client would otherwise see a CORS error instead of the 429.
+if settings.RATE_LIMIT_ENABLED:
+    app.add_middleware(RateLimitMiddleware, enabled=True)
+    logger.info("Rate limiting enabled")
+
+# 3. GZip compression of responses at or above the configured size
 app.add_middleware(
     GZipMiddleware,
     minimum_size=getattr(settings, "GZIP_MINIMUM_SIZE", 1024),
 )
 
-# 1. Request ID + performance logging
+# 4. Request ID + performance logging
 app.add_middleware(RequestIDMiddleware)
 app.add_middleware(PerformanceLoggingMiddleware)
 
-# Add security middleware if available
-if SECURITY_ENABLED:
-    try:
-        from app.core.security import setup_security_middleware
-
-        setup_security_middleware(app)
-        logger.info("Security middleware enabled")
-    except ImportError:
-        logger.warning("Security middleware not available")
-
-        # Fallback basic CORS
-        app.add_middleware(
-            CORSMiddleware,
-            allow_origins=settings.CORS_ORIGINS,
-            allow_credentials=True,
-            allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-            allow_headers=["*"],
-        )
-else:
-    # Basic CORS for development
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["*"],  # ⚠️ Development only!
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
-    logger.warning("Running with permissive CORS (development mode)")
-
-# Add rate limiting middleware if available
-if SECURITY_ENABLED and settings.RATE_LIMIT_ENABLED:
-    try:
-        from app.core.rate_limit import RateLimitMiddleware
-
-        app.add_middleware(RateLimitMiddleware, enabled=True)
-
-        logger.info("Rate limiting enabled")
-    except ImportError:
-        logger.warning("Rate limiting not available")
+# 5. CORS, request logging and, outermost, the security headers
+setup_security_middleware(app)
+logger.info("Security middleware enabled")
 
 # ----------------------------------------------
 # Prometheus metrics endpoint
@@ -361,10 +304,10 @@ async def log_requests(request: Request, call_next):
 
     logger.info("→ %s %s", request.method, request.url.path)
 
-    # Track authenticated users via API key header
+    # Count requests that present an API key header (valid or not)
     api_key = request.headers.get("X-API-Key")
     if api_key:
-        active_authenticated_requests.inc()
+        requests_with_api_key_header.inc()
 
     response = await call_next(request)
 
@@ -378,14 +321,20 @@ async def log_requests(request: Request, call_next):
         duration,
     )
 
+    # Label by route template, not by the raw path: the path is chosen by the
+    # caller, and one time series per distinct path would let anyone grow the
+    # metrics registry without bound by requesting random URLs.
+    route = request.scope.get("route")
+    endpoint = getattr(route, "path", None) or "unmatched"
+
     REQUEST_COUNT.labels(
         method=request.method,
-        endpoint=request.url.path,
+        endpoint=endpoint,
         status=response.status_code
     ).inc()
 
     REQUEST_LATENCY.labels(
-        endpoint=request.url.path
+        endpoint=endpoint
     ).observe(duration / 1000)
 
     APP_UPTIME.set(time.time() - START_TIME)
@@ -393,13 +342,14 @@ async def log_requests(request: Request, call_next):
     ACTIVE_REQUESTS.dec()
 
     if api_key:
-        active_authenticated_requests.dec()
+        requests_with_api_key_header.dec()
 
     return response
 
 
 @app.get("/metrics")
-def metrics():
+def metrics(_operator: Optional[Any] = Depends(require_operator_key)):
+    """Prometheus metrics.  Requires a valid API key unless DEBUG is on."""
     return Response(generate_latest(), media_type="text/plain")
 
 # ----------------------------------------------
@@ -462,50 +412,45 @@ async def root():
             "scan": "/api/v1/scan",
         },
         "security": {
-            "enabled": SECURITY_ENABLED,
-            "rate_limiting": settings.RATE_LIMIT_ENABLED if SECURITY_ENABLED else False,
-            "authentication": "API Key (optional)" if SECURITY_ENABLED else "None",
+            "enabled": True,
+            "rate_limiting": settings.RATE_LIMIT_ENABLED,
+            "authentication": "API Key (optional)",
         },
     }
 
 
 @app.get("/api/v1/info", tags=["System"])
-async def api_info():
+async def api_info(_operator: Optional[Any] = Depends(require_operator_key)):
     """
-    Detailed API information.
+    Detailed API information.  Requires a valid API key unless DEBUG is on.
 
     Returns:
         dict: Detailed API configuration
     """
-    info = {
+    return {
         "name": settings.APP_NAME,
         "version": settings.APP_VERSION,
         "environment": getattr(settings, "ENVIRONMENT", "unknown"),
         "debug": settings.DEBUG,
+        "security": {
+            "rate_limiting": settings.RATE_LIMIT_ENABLED,
+            "cors_configured": True,
+            "api_key_authentication": True,
+        },
+        "limits": {
+            "max_upload_size": f"{getattr(settings, 'MAX_UPLOAD_SIZE', 5242880) / 1024 / 1024:.1f}MB",
+            "allowed_extensions": getattr(settings, "ALLOWED_EXTENSIONS", [".sol"]),
+        },
     }
-
-    if SECURITY_ENABLED:
-        info.update(
-            {
-                "security": {
-                    "rate_limiting": settings.RATE_LIMIT_ENABLED,
-                    "cors_configured": True,
-                    "api_key_authentication": True,
-                },
-                "limits": {
-                    "max_upload_size": f"{getattr(settings, 'MAX_UPLOAD_SIZE', 5242880) / 1024 / 1024:.1f}MB",
-                    "allowed_extensions": getattr(settings, "ALLOWED_EXTENSIONS", [".sol"]),
-                },
-            }
-        )
-
-    return info
 
 
 @app.get("/api/v1/performance", tags=["System"], summary="Performance & cache metrics")
-async def performance_metrics() -> Dict[str, Any]:
+async def performance_metrics(
+    _operator: Optional[Any] = Depends(require_operator_key),
+) -> Dict[str, Any]:
     """
-    Return live performance and cache health metrics.
+    Return live performance and cache health metrics.  Requires a valid API
+    key unless DEBUG is on.
 
     Includes analysis cache hit-rate, Slither parse-cache size,
     and database connection pool status.
@@ -562,29 +507,19 @@ async def performance_metrics() -> Dict[str, Any]:
 @app.post("/api/v1/cache/invalidate", tags=["System"], summary="Clear analysis cache")
 async def invalidate_cache(
     request: Request,
-    api_key: Optional[Any] = Depends(get_optional_api_key),
+    api_key: Optional[Any] = Depends(require_operator_key),
 ) -> Dict[str, Any]:
     """
     Evict all entries from the in-memory analysis result cache.
 
     Useful after deploying new analysis rules or Slither upgrades.
     In debug mode this endpoint is open for local development.
-    In non-debug environments a valid API key is required.
+    In non-debug environments a valid API key is required
+    (``require_operator_key`` answers 401 without one).
 
     Returns:
         Dict with number of entries cleared.
     """
-    if not settings.DEBUG and not api_key:
-        if SECURITY_ENABLED:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="A valid API key is required to invalidate caches.",
-            )
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Cache invalidation is disabled outside debug mode.",
-        )
-
     try:
         from analysis.cache import analysis_cache
         from analysis.slither_wrapper import SlitherWrapper
@@ -616,18 +551,19 @@ async def invalidate_cache(
             "message": "All caches cleared successfully",
         }
     except Exception as exc:
+        # The exception text goes to the log, not to the caller.
         logger.error("Cache invalidation failed", exc_info=exc)
-        return {"error": str(exc)}
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Cache invalidation failed.",
+        ) from exc
 
 
 # ----------------------------------------------
 # Routers
 # ----------------------------------------------
-if _scan_router_available and scan_router is not None:
-    app.include_router(scan_router, prefix="/api/v1", tags=["Scanning"])
-    logger.info("Scan router mounted at /api/v1/scan")
-else:  # pragma: no cover
-    logger.error("Scan router unavailable — scanning endpoints not registered")
+app.include_router(scan_router, tags=["Scanning"])
+logger.info("Scan router mounted at /api/v1/scan")
 
 # ----------------------------------------------
 # Debug-only endpoints
@@ -648,19 +584,13 @@ if settings.DEBUG:  # pragma: no cover
     @app.get("/debug/config", tags=["Debug"], include_in_schema=False)
     async def debug_config():
         """Show current configuration (debug only)"""
-        if SECURITY_ENABLED:
-            return {
-                "security_enabled": True,
-                "environment": settings.ENVIRONMENT,
-                "debug": settings.DEBUG,
-                "rate_limiting": settings.RATE_LIMIT_ENABLED,
-                "cors_origins": settings.CORS_ORIGINS[:3],  # First 3 only
-            }
-        else:
-            return {
-                "security_enabled": False,
-                "message": "Running in basic mode. Enable security features by setting up core modules.",
-            }
+        return {
+            "security_enabled": True,
+            "environment": settings.ENVIRONMENT,
+            "debug": settings.DEBUG,
+            "rate_limiting": settings.RATE_LIMIT_ENABLED,
+            "cors_origins": settings.CORS_ORIGINS[:3],  # First 3 only
+        }
 
 
 # ----------------------------------------------
@@ -671,8 +601,14 @@ if __name__ == "__main__":  # pragma: no cover
 
     uvicorn.run(
         "main:app",
-        host=getattr(settings, "HOST", "0.0.0.0"),
+        host=getattr(settings, "HOST", "127.0.0.1"),
         port=getattr(settings, "PORT", 8000),
         reload=settings.DEBUG,
         log_level="debug" if settings.DEBUG else "info",
+        # X-Forwarded-For is handled by app.core.network (TRUSTED_PROXIES).
+        # With uvicorn's default, any connection from 127.0.0.1 could set
+        # its own client address through that header.
+        proxy_headers=False,
+        # Do not announce the server software in a "Server" response header.
+        server_header=False,
     )

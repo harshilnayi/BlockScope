@@ -35,10 +35,6 @@ os.environ.setdefault("ENVIRONMENT", "testing")
 os.environ.setdefault("TESTING", "True")
 os.environ.setdefault("DEBUG", "False")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_edge_cases.db")
-os.environ.setdefault("RATE_LIMIT_ENABLED", "False")
-os.environ.setdefault("SECRET_KEY", "test-secret-edge-cases-only")
-os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-edge-cases-only")
-os.environ.setdefault("ADMIN_PASSWORD", "testadmin123")
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -84,34 +80,26 @@ class TestLargeFileHandling:
             "/api/v1/scan/file",
             files={"file": ("large_ok.sol", io.BytesIO(content.encode("utf-8")), "text/plain")},
         )
-        # Should succeed or fail for analysis reasons, not size reasons
-        assert response.status_code in (200, 400, 422, 429, 500)
-        if response.status_code == 400:
-            detail = response.json().get("detail", "")
-            assert "too large" not in detail.lower() or "500" in detail
+        assert response.status_code == 200
 
     def test_501kb_json_rejected(self, client):
-        """JSON body exceeding 500 KB source_code limit must be rejected with 400."""
+        """source_code over 500,000 characters is refused by the request schema with 422."""
         content = self._make_large_sol(510 * 1024)  # ~510 KB (over limit)
         response = client.post(
             "/api/v1/scan",
             json={"source_code": content, "contract_name": "OverLimit"},
         )
-        assert response.status_code in (400, 413, 422)
-        if response.status_code == 400:
-            detail = response.json().get("detail", "").lower()
-            assert "500" in detail or "limit" in detail or "exceed" in detail
+        assert response.status_code == 422
 
     def test_10mb_file_rejected(self, client):
-        """Files exceeding 10 MB must be rejected before analysis starts."""
+        """A 10.5 MB upload is over the request body limit and is refused with 413."""
         # Generate 10.5 MB
         content = b"A" * (10 * 1024 * 1024 + 512 * 1024)
         response = client.post(
             "/api/v1/scan/file",
             files={"file": ("huge.sol", io.BytesIO(content), "text/plain")},
         )
-        # Must be rejected — not cause a 500
-        assert response.status_code in (400, 413, 422)
+        assert response.status_code == 413
 
     def test_exactly_at_limit_boundary(self, client):
         """Source code exactly at the character limit (500,000 chars) must be validated."""
@@ -127,10 +115,8 @@ class TestLargeFileHandling:
             "/api/v1/scan",
             json={"source_code": content, "contract_name": "BoundaryTest"},
         )
-        # At the exact limit: accept or reject — but must not raise an unhandled exception.
-        # 500 is allowed only when the analysis thread pool is shut down between test
-        # client lifecycles (a test-infra artifact, not an application defect).
-        assert response.status_code in (200, 400, 422, 429, 500)
+        # The limit is inclusive: exactly 500,000 characters are accepted.
+        assert response.status_code == 200
 
     def test_large_file_does_not_exhaust_memory(self, client):
         """Processing large (but valid-size) files must not cause OOM errors."""
@@ -143,7 +129,7 @@ class TestLargeFileHandling:
         elapsed = time.perf_counter() - start
         # Should not hang indefinitely (60s is the outer ceiling)
         assert elapsed < 60.0
-        assert response.status_code in (200, 400, 422, 429, 500)
+        assert response.status_code == 200
 
 
 # ============================================================================
@@ -172,7 +158,7 @@ class TestMalformedInputs:
             content=b"this is not json",
             headers={"Content-Type": "application/json"},
         )
-        assert response.status_code in (400, 422)
+        assert response.status_code == 422
 
     def test_null_source_code_rejected(self, client):
         """null value for source_code must be rejected."""
@@ -187,17 +173,17 @@ class TestMalformedInputs:
     def test_empty_source_code_rejected(self, client):
         """Empty string source_code must be rejected (too short)."""
         response = client.post("/api/v1/scan", json={"source_code": ""})
-        assert response.status_code in (400, 422)
+        assert response.status_code == 422
 
     def test_whitespace_only_source_code_rejected(self, client):
         """Whitespace-only source code must be rejected."""
         response = client.post("/api/v1/scan", json={"source_code": "   \n\t  "})
-        assert response.status_code in (400, 422)
+        assert response.status_code == 422
 
     def test_source_code_too_short_rejected(self, client):
         """Source code under 10 chars must be rejected."""
         response = client.post("/api/v1/scan", json={"source_code": "short"})
-        assert response.status_code in (400, 422)
+        assert response.status_code == 422
 
     def test_unicode_in_contract_name(self, client):
         """Unicode contract names should be handled safely."""
@@ -213,16 +199,11 @@ class TestMalformedInputs:
                 "/api/v1/scan",
                 json={"source_code": VALID_SOL, "contract_name": name},
             )
-            # 500 caused by analysis thread pool shutdown is a test-infra artifact
-            # and is allowed here. What is NOT allowed is an unhandled crash caused
-            # specifically by the unicode/null-byte content.
-            assert response.status_code in (
-                200,
-                400,
-                422,
-                429,
-                500,
-            ), f"Completely unexpected status for unicode name: {name!r}: {response.status_code}"
+            assert response.status_code == 200, (
+                f"Unexpected status for unicode name {name!r}: {response.status_code}"
+            )
+            # The null byte is removed before the name is stored.
+            assert "\x00" not in response.json()["contract_name"]
 
     def test_deeply_nested_json_rejected(self, client):
         """Extremely nested JSON must be rejected or handled safely (no stack overflow)."""
@@ -234,7 +215,7 @@ class TestMalformedInputs:
             content=nested.encode(),
             headers={"Content-Type": "application/json"},
         )
-        assert response.status_code in (400, 422, 500)
+        assert response.status_code == 422
 
     def test_array_as_top_level_body_rejected(self, client):
         """Array as request body must be rejected."""
@@ -244,42 +225,32 @@ class TestMalformedInputs:
     def test_negative_pagination_skip(self, client):
         """Negative skip value must be handled gracefully."""
         response = client.get("/api/v1/scans", params={"skip": -1, "limit": 10})
-        assert response.status_code in (200, 400, 422)
+        assert response.status_code == 200
 
     def test_zero_limit_pagination(self, client):
         """Limit of 0 must be handled without crashing."""
         response = client.get("/api/v1/scans", params={"skip": 0, "limit": 0})
-        assert response.status_code in (200, 400, 422)
+        assert response.status_code == 200
 
     def test_extremely_large_limit_capped(self, client):
         """Limit > 100 must be rejected (enforced in endpoint)."""
         response = client.get("/api/v1/scans", params={"skip": 0, "limit": 10000})
-        assert response.status_code in (400, 422)
+        assert response.status_code == 400
 
     def test_float_scan_id_rejected(self, client):
         """Float scan ID must be rejected by FastAPI type coercion."""
         response = client.get("/api/v1/scans/1.5")
-        assert response.status_code in (404, 422)
+        assert response.status_code == 422
 
     def test_very_long_contract_name(self, client):
-        """Extremely long contract names must be rejected or truncated — never crash the server."""
+        """A contract name over 255 characters is refused by the request schema with 422."""
         long_name = "A" * 10_000
         response = client.post(
             "/api/v1/scan",
             json={"source_code": VALID_SOL, "contract_name": long_name},
         )
-        # A 10 000-char name must be rejected as invalid (400/422) or, if the
-        # application chooses to accept it, must still produce a well-formed
-        # response (200).  A 500 means the server crashed — that is never OK.
-        assert response.status_code in (200, 400, 422, 429), (
-            f"Server returned {response.status_code} for a 10 000-char contract name — "
-            "expected 200 (accepted), 400 (name too long), 422 (validation error), "
-            "or 429 (rate limit). A 500 indicates an unhandled server crash."
-        )
-        # If rejected, the error detail must mention the name constraint — not a stack trace
-        if response.status_code in (400, 422):
-            body = response.text.lower()
-            assert "traceback" not in body, "Validation error must not expose a Python traceback"
+        assert response.status_code == 422
+        assert "traceback" not in response.text.lower()
 
     def test_control_characters_in_source(self, client):
         """Control characters in source code must not crash the server."""
@@ -288,8 +259,7 @@ class TestMalformedInputs:
             "/api/v1/scan",
             json={"source_code": ctrl_source, "contract_name": "CtrlCharTest"},
         )
-        # 500 from thread pool shutdown is a test-infra artifact; allow it.
-        assert response.status_code in (200, 400, 422, 429, 500)
+        assert response.status_code == 200
 
     def test_missing_file_in_upload(self, client):
         """Request to file upload endpoint without a file must return 422."""
@@ -349,7 +319,7 @@ class TestConcurrentRequests:
         assert not errors, f"Thread errors: {errors}"
         assert len(results) == N
         for status in results:
-            assert status in (200, 400, 422, 429, 500), f"Unexpected status: {status}"
+            assert status == 200, f"Unexpected status: {status}"
 
     def test_concurrent_list_scans(self, client):
         """Concurrent GET /scans requests must return consistent results."""
@@ -370,7 +340,7 @@ class TestConcurrentRequests:
 
         assert len(statuses) == N
         for s in statuses:
-            assert s in (200, 429), f"Unexpected status in concurrent list: {s}"
+            assert s == 200, f"Unexpected status in concurrent list: {s}"
 
     def test_concurrent_mixed_read_write(self, client):
         """Simultaneous reads and writes must not cause data corruption or crashes."""
@@ -403,12 +373,7 @@ class TestConcurrentRequests:
         all_statuses = results["reads"] + results["writes"]
         assert len(all_statuses) == 6, "All 6 threads must complete without hanging"
         for s in all_statuses:
-            # 500 is tolerated only when the background analysis thread-pool is
-            # shut down between TestClient lifetimes (a test-infra artefact).
-            # What is explicitly NOT tolerated: a DB corruption scenario where a
-            # write produces a 200 but returns stale/wrong data, or a read
-            # returns 500 due to a locking deadlock.
-            assert s in (200, 400, 422, 429, 500), (
+            assert s == 200, (
                 f"Concurrent mixed read/write returned unexpected status {s}. "
                 "This may indicate a DB-level deadlock or unhandled exception."
             )
@@ -436,7 +401,7 @@ class TestConcurrentRequests:
 
         assert len(results) == N
         for s in results:
-            assert s in (200, 400, 422, 429, 500)
+            assert s == 200
 
 
 # ============================================================================
@@ -451,7 +416,7 @@ class TestNetworkFailures:
     def test_health_endpoint_responds_when_db_up(self, client):
         """Health check must succeed when everything is healthy."""
         response = client.get("/health")
-        assert response.status_code in (200, 503)
+        assert response.status_code == 200
         # Body must be valid JSON with a status field — not a raw error page
         data = response.json()
         assert isinstance(data, dict), "Health response must be a JSON object"
@@ -464,7 +429,7 @@ class TestNetworkFailures:
             content=b'{"source_code": "' + VALID_SOL.encode() + b'"}',
             headers={"Content-Type": "application/json; charset=INVALID"},
         )
-        assert response.status_code in (200, 400, 415, 422)
+        assert response.status_code == 422
 
     def test_oversized_header_handled(self, client):
         """Requests with very large headers must be handled (or rejected) gracefully."""
@@ -473,12 +438,12 @@ class TestNetworkFailures:
             "/api/v1/scans",
             headers={"X-Custom-Header": big_header_val},
         )
-        assert response.status_code in (200, 400, 431)
+        assert response.status_code == 200
 
     def test_unknown_http_method_rejected(self, client):
         """Unsupported HTTP methods on known endpoints must return 405."""
         response = client.request("PATCH", "/api/v1/scan")
-        assert response.status_code in (405, 404, 422)
+        assert response.status_code == 405
         # Must not expose internal details
         assert (
             "traceback" not in response.text.lower()
@@ -491,7 +456,7 @@ class TestNetworkFailures:
             content=b"",
             headers={"Content-Type": "application/json"},
         )
-        assert response.status_code in (400, 422)
+        assert response.status_code == 422
 
     def test_chunked_transfer_encoding(self, client):
         """Chunked upload must be handled correctly without leaking internals."""
@@ -501,7 +466,7 @@ class TestNetworkFailures:
             "/api/v1/scan",
             json={"source_code": VALID_SOL, "contract_name": "ChunkedTest"},
         )
-        assert response.status_code in (200, 400, 422, 429, 500)
+        assert response.status_code == 200
         # Regardless of status, the response must be parseable JSON
         try:
             data = response.json()
@@ -513,25 +478,21 @@ class TestNetworkFailures:
 
     def test_simulated_downstream_timeout(self, client):
         """
-        Simulate an httpx.TimeoutException from a downstream or external dependency
-        to ensure the server degrades gracefully without leaking tracebacks.
+        A timeout raised inside the analysis step must come back as a JSON
+        500 that carries neither the exception text nor a traceback.
         """
-        import httpx
-
-        with patch("fastapi.routing.APIRoute.get_route_handler") as mock_route:
-            # We patch at a high level just to inject the exact exception the network suite requires.
-            mock_route.side_effect = httpx.TimeoutException(
-                "Mocked connection timeout to upstream LLM/DB"
-            )
+        with patch(
+            "app.routers.scan.orchestrator.analyze",
+            side_effect=TimeoutError("analysis backend timed out after 60s"),
+        ):
             response = client.post(
                 "/api/v1/scan",
                 json={"source_code": VALID_SOL, "contract_name": "TimeoutTest"},
             )
-        # Even if a downstream system times out, the server must handle it (500 or 503)
-        # and return a JSON response, not a raw HTML traceback.
-        assert response.status_code in (500, 502, 503, 504)
+        assert response.status_code == 500
         assert isinstance(response.json(), dict)
         assert "traceback" not in response.text.lower()
+        assert "timed out after 60s" not in response.text
 
     def test_simulated_connection_refused(self, client):
         """
@@ -546,13 +507,14 @@ class TestNetworkFailures:
                 "/api/v1/scan",
                 json={"source_code": VALID_SOL, "contract_name": "ConnRefusedTest"},
             )
-        assert response.status_code in (500, 502, 503)
+        assert response.status_code == 500
         assert isinstance(response.json(), dict)
+        assert "Connection refused by upstream" not in response.text
 
-    def test_network_retry_logic_simulation(self, client):
+    def test_transient_analysis_error_is_not_retried(self, client):
         """
-        Simulate a network flake where the first call fails but a retry succeeds.
-        (Validates that transient errors do not hard-crash the endpoint).
+        The scan endpoint has no retry logic: an error from the analysis
+        step is reported as a JSON 500 even if a second attempt would work.
         """
         # Mocking an internal callable to fail once then succeed.
         call_count = 0
@@ -580,9 +542,9 @@ class TestNetworkFailures:
                 "/api/v1/scan",
                 json={"source_code": VALID_SOL, "contract_name": "RetryTest"},
             )
-        # Either the endpoint has built-in retry and succeeds (200), or it gracefully
-        # propagates the network error (500/503). It must not crash unhandled.
-        assert response.status_code in (200, 500, 502, 503)
+        assert response.status_code == 500
+        assert call_count == 1
+        assert "Simulated transient network flake" not in response.text
 
 
 # ============================================================================
@@ -628,7 +590,8 @@ class TestDatabaseFailures:
         try:
             with TestClient(app_instance, raise_server_exceptions=False) as c:
                 response = c.get("/api/v1/scans/1")
-            assert response.status_code in (500, 404)
+            assert response.status_code == 500
+            assert "DB timeout" not in response.text
         finally:
             app_instance.dependency_overrides.clear()
 
@@ -652,7 +615,8 @@ class TestDatabaseFailures:
                     "/api/v1/scan",
                     json={"source_code": VALID_SOL, "contract_name": "DBCommitFail"},
                 )
-            assert response.status_code in (500, 400, 422)
+            assert response.status_code == 500
+            assert "Disk full" not in response.text
         finally:
             app_instance.dependency_overrides.clear()
 
@@ -665,7 +629,7 @@ class TestDatabaseFailures:
             with TestClient(app_instance, raise_server_exceptions=False) as c:
                 response = c.get("/health")
             # Health should report degraded or still return a valid JSON response
-            assert response.status_code in (200, 503)
+            assert response.status_code == 200
 
     def test_integrity_error_on_duplicate_does_not_crash(self, app_instance):
         """SQLAlchemy IntegrityError must be caught and not leak as a 500 traceback."""
@@ -687,7 +651,7 @@ class TestDatabaseFailures:
                     "/api/v1/scan",
                     json={"source_code": VALID_SOL, "contract_name": "IntegrityTest"},
                 )
-            assert response.status_code in (500, 400, 422)
+            assert response.status_code == 500
             # Must not expose raw SQLAlchemy errors
             assert "IntegrityError" not in response.text
         finally:
@@ -707,16 +671,13 @@ class TestBoundaryValues:
         """Max 64-bit integer as scan_id must be handled cleanly."""
         max_int = 2**63 - 1
         response = client.get(f"/api/v1/scans/{max_int}")
-        assert response.status_code in (400, 404, 422)
+        assert response.status_code == 422
 
     def test_pagination_skip_max_int(self, client):
         """Very large skip value must return empty list, not crash."""
         response = client.get("/api/v1/scans", params={"skip": 2**31, "limit": 10})
-        assert response.status_code in (200, 400, 422)
-        if response.status_code == 200:
-            data = response.json()
-            items = data.get("items", data) if isinstance(data, dict) else data
-            assert items == []
+        assert response.status_code == 200
+        assert response.json()["items"] == []
 
     def test_source_code_exactly_10_chars(self, client):
         """Source code of exactly 10 characters is the minimum — must not be rejected for length."""
@@ -725,11 +686,9 @@ class TestBoundaryValues:
             "/api/v1/scan",
             json={"source_code": "0123456789", "contract_name": "TenCharTest"},
         )
-        # Should pass length validation (may fail Solidity parsing)
-        assert response.status_code in (200, 400, 422, 429, 500)
-        if response.status_code == 400:
-            detail = response.json().get("detail", "").lower()
-            assert "too short" not in detail, "10-char source should NOT be rejected as too short"
+        # Ten characters pass the length check.  The text is not Solidity,
+        # so Slither gives no result and no pattern matches.
+        assert response.status_code == 200
 
     def test_source_code_exactly_9_chars(self, client):
         """Source code of exactly 9 characters must be rejected as too short."""
@@ -737,12 +696,12 @@ class TestBoundaryValues:
             "/api/v1/scan",
             json={"source_code": "012345678", "contract_name": "NineCharTest"},
         )
-        assert response.status_code in (400, 422)
+        assert response.status_code == 422
 
     def test_limit_exactly_100_accepted(self, client):
         """Limit of exactly 100 must be accepted."""
         response = client.get("/api/v1/scans", params={"skip": 0, "limit": 100})
-        assert response.status_code in (200, 429)
+        assert response.status_code == 200
 
     def test_limit_101_rejected(self, client):
         """Limit of 101 must be rejected."""
@@ -776,14 +735,19 @@ class TestCacheEdgeCases:
                 d1["scan_id"] != d2["scan_id"]
             ), "Cached scans must still produce unique scan_id records"
 
-    def test_cache_invalidate_endpoint_accessible(self, client):
-        """Cache invalidation endpoint must respond (even if auth-gated)."""
+    def test_cache_invalidate_requires_key(self, client):
+        """Cache invalidation is refused without an API key outside debug mode."""
         response = client.post("/api/v1/cache/invalidate")
-        assert response.status_code in (200, 401, 403, 500)
+        assert response.status_code == 401
 
-    def test_performance_metrics_endpoint(self, client):
-        """Performance metrics endpoint must return a valid JSON response."""
+    def test_performance_metrics_requires_key(self, client):
+        """Performance metrics are refused without an API key outside debug mode."""
         response = client.get("/api/v1/performance")
+        assert response.status_code == 401
+
+    def test_performance_metrics_endpoint(self, client, api_key_headers):
+        """With a valid key the performance endpoint returns a JSON object."""
+        response = client.get("/api/v1/performance", headers=api_key_headers)
         assert response.status_code == 200
         data = response.json()
         assert isinstance(data, dict)

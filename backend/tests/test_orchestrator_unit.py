@@ -107,7 +107,7 @@ class MixedRule(VulnerabilityRule):
 def test_analyze_returns_scan_result(slither_available):
     orchestrator = AnalysisOrchestrator(rules=[DummyRule()])
     # Patch the instance so rules get an AST to work with
-    orchestrator.slither_wrapper.available = True
+    orchestrator.slither_wrapper._available = True
     orchestrator.slither_wrapper.parse_contract = lambda path: type('Obj', (), {'detectors_results': [], 'contracts': []})()
     orchestrator.slither_wrapper.get_ast_nodes = lambda obj: {"dummy": "ast"}
 
@@ -129,18 +129,18 @@ def test_analyze_returns_scan_result(slither_available):
 def test_analyze_with_no_rules_and_no_slither(scan_request):
     orchestrator = AnalysisOrchestrator(rules=[])
 
-    with patch.object(orchestrator.slither_wrapper, "available", False):
+    with patch.object(orchestrator.slither_wrapper, "_available", False):
         result = orchestrator.analyze(scan_request)
 
     assert result.vulnerabilities_count == 0
     assert result.overall_score == 100
-    assert result.summary.startswith("No vulnerabilities")
+    assert result.summary == "No findings (Slither did not run; pattern checks only)"
 
 
 def test_rule_failure_does_not_break_analysis(scan_request):
     orchestrator = AnalysisOrchestrator(rules=[FailingRule()])
 
-    with patch.object(orchestrator.slither_wrapper, "available", False):
+    with patch.object(orchestrator.slither_wrapper, "_available", False):
         result = orchestrator.analyze(scan_request)
 
     assert result.vulnerabilities_count == 0
@@ -150,7 +150,7 @@ def test_rule_failure_does_not_break_analysis(scan_request):
 def test_score_calculation_multiple_severities(slither_available):
     orchestrator = AnalysisOrchestrator(rules=[MixedRule()])
     # Patch the instance so rules get an AST to work with
-    orchestrator.slither_wrapper.available = True
+    orchestrator.slither_wrapper._available = True
     orchestrator.slither_wrapper.parse_contract = lambda path: type('Obj', (), {'detectors_results': [], 'contracts': []})()
     orchestrator.slither_wrapper.get_ast_nodes = lambda obj: {"dummy": "ast"}
 

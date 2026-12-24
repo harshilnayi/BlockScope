@@ -17,10 +17,7 @@ import pytest
 os.environ.setdefault("ENVIRONMENT", "testing")
 os.environ.setdefault("TESTING", "True")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test.db")
-os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production-use-only")
-os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-not-for-production-use-only")
 os.environ.setdefault("LOG_FILE_ENABLED", "False")
-os.environ.setdefault("ADMIN_PASSWORD", "testadmin123")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
@@ -142,10 +139,11 @@ class TestAnalyzeCore:
         score = orc._calculate_score(findings)
         assert score == 95
 
-    def test_summary_safe_when_no_findings(self):
+    def test_summary_when_no_findings(self):
         orc = AnalysisOrchestrator(rules=[])
         result = orc.analyze(_request())
-        assert "SAFE" in result.summary or "No vulnerabilities" in result.summary
+        assert result.summary.startswith("No findings")
+        assert "SAFE" not in result.summary
 
 
 # ══════════════════════════════════════════════════════════════
@@ -328,10 +326,10 @@ class TestSummaryGeneration:
     def _orc(self):
         return AnalysisOrchestrator(rules=[])
 
-    def test_summary_safe_when_no_issues(self):
+    def test_summary_when_no_issues(self):
         orc = self._orc()
         s = orc._generate_summary({"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}, 100)
-        assert "SAFE" in s or "No vulnerabilities" in s
+        assert s == "No findings"
 
     def test_summary_unsafe_when_many_criticals(self):
         orc = self._orc()

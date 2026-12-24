@@ -1,5 +1,10 @@
 """
-Wrapper around Slither for AST parsing.
+Wrapper around Slither: compiles and parses a contract, then runs Slither's
+detectors on it.
+
+Slither needs a Solidity compiler (``solc``).  Without one the parse fails,
+the orchestrator logs a warning and the scan result contains only the
+findings of the source pattern checks in ``analysis/source_rules.py``.
 
 Performance improvements over the original:
   - Timeout protection  - parse_contract() abandons long-running parses after
@@ -20,7 +25,6 @@ import logging
 import multiprocessing
 import os
 import pickle
-import queue
 import threading
 import time
 from collections import OrderedDict
@@ -96,32 +100,85 @@ def _can_pickle(value: Any) -> bool:
         return False
 
 
-def _parse_contract_subprocess(file_path: str, result_queue: Any) -> None:
-    """Worker entrypoint that runs Slither in a killable child process."""
+# Upper bound on the error text a parse child sends back.  Compiler output for
+# a large contract can run to megabytes; the parent only logs it.
+_MAX_ERROR_CHARS = 4000
+
+
+def _truncate_error(text: str) -> str:
+    if len(text) <= _MAX_ERROR_CHARS:
+        return text
+    return f"{text[:_MAX_ERROR_CHARS]}... [{len(text) - _MAX_ERROR_CHARS} more characters]"
+
+
+# Detector impact levels that are reported.  Slither's "Informational" and
+# "Optimization" detectors (naming conventions, pragma style, gas hints) are
+# not run: they are not vulnerabilities and would lower every score.
+_REPORTED_IMPACTS = ("High", "Medium", "Low")
+
+
+def _run_detectors(slither_obj: Any) -> list:
+    """
+    Register Slither's built-in detectors and return their results.
+
+    ``Slither(path)`` only compiles and parses.  Detectors have to be
+    registered and run explicitly, which is what the ``slither`` command
+    line tool does.  Each result is a plain dict with the keys ``check``,
+    ``impact``, ``confidence``, ``description`` and ``elements``.
+    """
+    import inspect
+
+    from slither.detectors import all_detectors
+    from slither.detectors.abstract_detector import AbstractDetector, classification_txt
+
+    for _name, detector in inspect.getmembers(all_detectors, inspect.isclass):
+        if not issubclass(detector, AbstractDetector) or detector is AbstractDetector:
+            continue
+        if classification_txt.get(detector.IMPACT) not in _REPORTED_IMPACTS:
+            continue
+        slither_obj.register_detector(detector)
+
+    results: list = []
+    for detector_results in slither_obj.run_detectors():
+        results.extend(detector_results)
+    return results
+
+
+def _parse_contract_subprocess(file_path: str, result_conn: Any) -> None:
+    """
+    Worker entrypoint that runs Slither in a killable child process.
+
+    Sends one ``(status, payload)`` tuple through ``result_conn``, the write
+    end of a pipe.  ``send`` blocks until the parent has read the message, so
+    the parent must read before it waits for this process to exit.
+    """
     try:
-        from slither import Slither
+        try:
+            from slither import Slither
 
-        slither_obj = Slither(file_path)
-        detectors_results = getattr(slither_obj, "detectors_results", [])
-        contracts = getattr(slither_obj, "contracts", None)
-        contracts_serialized = True
+            slither_obj = Slither(file_path)
+            detectors_results = _run_detectors(slither_obj)
+            contracts = getattr(slither_obj, "contracts", None)
+            contracts_serialized = True
 
-        if contracts is not None and not _can_pickle(contracts):
-            contracts = None
-            contracts_serialized = False
+            if contracts is not None and not _can_pickle(contracts):
+                contracts = None
+                contracts_serialized = False
 
-        result_queue.put(
-            (
-                "ok",
-                _SlitherParseResult(
-                    detectors_results=detectors_results,
-                    contracts=contracts,
-                    contracts_serialized=contracts_serialized,
-                ),
+            result_conn.send(
+                (
+                    "ok",
+                    _SlitherParseResult(
+                        detectors_results=detectors_results,
+                        contracts=contracts,
+                        contracts_serialized=contracts_serialized,
+                    ),
+                )
             )
-        )
-    except Exception as exc:  # pragma: no cover - exercised via parent path
-        result_queue.put(("err", f"{exc.__class__.__name__}: {exc}"))
+        except Exception as exc:  # pragma: no cover - exercised via parent path
+            result_conn.send(("err", _truncate_error(f"{exc.__class__.__name__}: {exc}")))
+    finally:
+        result_conn.close()
 
 
 class SlitherWrapper:
@@ -250,36 +307,53 @@ class SlitherWrapper:
         return parser_module.startswith("slither")
 
     def _parse_contract_with_subprocess(self, path: Path) -> _SlitherParseResult:
-        """Run a Slither parse in a child process so timeout enforcement is real."""
+        """
+        Run a Slither parse in a child process so timeout enforcement is real.
+
+        The result comes back through a pipe.  The parent reads the pipe
+        first and waits for the child to exit afterwards: a child that is
+        still writing a result larger than the pipe buffer (about 64 KB)
+        cannot exit, so waiting for the exit first would report every large
+        result as a timeout.
+        """
         ctx = multiprocessing.get_context("spawn")
-        result_queue = ctx.Queue(maxsize=1)
+        recv_conn, send_conn = ctx.Pipe(duplex=False)
         process = ctx.Process(
             target=_parse_contract_subprocess,
-            args=(str(path), result_queue),
+            args=(str(path), send_conn),
             daemon=True,
         )
         process.start()
-        process.join(self.timeout)
-
-        if process.is_alive():
-            process.terminate()
-            process.join(5)
-            logger.error(
-                "Slither parse timed out for '%s' after %.1fs; child process terminated",
-                path.name,
-                self.timeout,
-            )
-            raise TimeoutError(f"Slither parse exceeded timeout ({self.timeout:.1f}s)")
+        # Only the child holds the write end from here on, so the read end
+        # reports end-of-file if the child dies without sending a result.
+        send_conn.close()
 
         try:
-            status, payload = result_queue.get_nowait()
-        except queue.Empty as exc:
-            raise RuntimeError(
-                f"Slither parse exited without producing a result (exitcode={process.exitcode})"
-            ) from exc
+            # True as soon as the first bytes of a result arrive, or at
+            # end-of-file.  False means the child is still working.
+            if not recv_conn.poll(self.timeout):
+                process.terminate()
+                logger.error(
+                    "Slither parse timed out for '%s' after %.1fs; child process terminated",
+                    path.name,
+                    self.timeout,
+                )
+                raise TimeoutError(f"Slither parse exceeded timeout ({self.timeout:.1f}s)")
+
+            try:
+                status, payload = recv_conn.recv()
+            except (EOFError, OSError) as exc:
+                process.join(5)
+                raise RuntimeError(
+                    "Slither parse exited without producing a result "
+                    f"(exitcode={process.exitcode})"
+                ) from exc
         finally:
-            result_queue.close()
-            result_queue.join_thread()
+            recv_conn.close()
+            process.join(5)
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
 
         if status != "ok":
             raise RuntimeError(str(payload))

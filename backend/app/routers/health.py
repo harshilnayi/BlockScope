@@ -1,3 +1,4 @@
+import logging
 import shutil
 import time
 from pathlib import Path
@@ -24,6 +25,8 @@ from app.core.database import engine
 from app.core.config import settings  # type: ignore[no-redef]
 
 router = APIRouter(prefix="/health", tags=["health"])
+
+logger = logging.getLogger("blockscope.health")
 
 startup_complete = False
 
@@ -162,6 +165,17 @@ def health():
     }
 
 
+def _statuses_only(checks: dict) -> dict:
+    """
+    Reduce each check result to its status.
+
+    The health endpoints need no key.  Exception text from the database or
+    Redis driver (host names, ports) and disk and memory figures are written
+    to the log and left out of the response.
+    """
+    return {name: {"status": result["status"]} for name, result in checks.items()}
+
+
 @router.get("/ready")
 def readiness():
     db = check_database()
@@ -188,10 +202,17 @@ def readiness():
         or response_time["status"] == "critical"
     )
 
-    if critical:
-        return JSONResponse(status_code=503, content={"status": "not_ready", "checks": checks})
+    for name, result in checks.items():
+        if result["status"] not in ("ok", "healthy", "disabled"):
+            logger.warning("Readiness check %s: %s", name, result)
 
-    return {"status": "ready", "checks": checks}
+    if critical:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "checks": _statuses_only(checks)},
+        )
+
+    return {"status": "ready", "checks": _statuses_only(checks)}
 
 
 @router.get("/startup")

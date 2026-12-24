@@ -1,103 +1,85 @@
 # Changelog
 
-All notable changes to BlockScope will be documented in this file.
+## Unreleased
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Security
 
-## [1.0.0] - 2026-05-20
+- Rate limiter: a request is counted per API key only if the key validates;
+  every other request is counted per client address. Before, any value in
+  the `X-API-Key` header opened a new bucket with raised limits.
+- `X-Forwarded-For` is read only from proxies listed in `TRUSTED_PROXIES`.
+  uvicorn is started with `--no-proxy-headers`.
+- The Redis limiter records and counts a request in one transaction.
+- A scan created with an API key is visible only to that key and can be
+  deleted only by it. Scans created without a key remain public.
+- `/metrics`, `/api/v1/info`, `/api/v1/performance` and
+  `/api/v1/cache/invalidate` require a valid key unless `DEBUG=True`.
+- An invalid API key is answered with 401 on the scan and operator
+  endpoints instead of being ignored.
+- Per-key IP allow-lists are enforced.
+- Request metrics are labelled by route template instead of raw path.
+- Rate limiter: the exemption for `/health` and the docs pages was decided
+  on `request.url.path`, which Starlette builds from the Host header.
+  `Host: x/health?` exempted any request. The routed path is used now.
+- Rate limiter: `/metrics` is no longer exempt, and IPv6 clients are counted
+  per /64 network instead of per address.
+- FastAPI 0.109.0 to 0.168.4, Starlette to 1.11.2, python-multipart 0.0.6 to
+  0.0.37, pydantic to 2.14.4, python-dotenv to 1.2.4, requests to 2.34.2.
+  This closes CVE-2024-24762 (a crafted Content-Type header blocked the
+  event loop) and later advisories for the same packages.
+- Request bodies over `MAX_REQUEST_BODY_SIZE` (default 6 MB) are refused
+  with 413 while they are received.
+- 429 responses and CORS preflight answers carry the security headers, and
+  429 responses carry the CORS headers.
+- `/health/ready` and `/api/v1/cache/invalidate` no longer return exception
+  text; `/health/ready` no longer returns disk and memory figures.
+- `/openapi.json` is not served when `ENABLE_API_DOCS=False`.
+- uvicorn is started with `--no-server-header`.
+- The application no longer starts if its settings, key checks, rate limiter
+  or security middleware cannot be imported.
 
-### Added
+Fixed
 
-#### Core Analysis Engine
-- ML-powered smart contract vulnerability detection with confidence scoring
-- Slither static analysis integration with timeout protection and subprocess isolation
-- Rule-based pattern matching for common vulnerability classes (reentrancy, overflow, access control)
-- SHA-256 content-addressed analysis caching (LRU, 512 entries, 30-min TTL)
-- Concurrent scan execution via bounded thread pool (4 workers)
+- API keys could not be used with a database built from the migrations: no
+  migration created `api_keys`, and keys with an expiry date caused a 500.
+  Migration `0003` adds the table and `scans.api_key_id`.
+- Slither's detectors were never run, so Slither produced no findings.
+- A Slither result larger than about 64 KB (roughly 55 findings) was
+  reported as a timeout after `SLITHER_TIMEOUT` seconds and dropped.
+- A scan ID above the 32-bit range caused a 500; it is refused with 422.
+- The application could not be started twice in one process.
+- `docker compose up` works from a fresh clone and applies migrations.
 
-#### REST API
-- `POST /api/v1/scan/file` — upload and analyze Solidity contracts
-- `GET /api/v1/scans` — paginated scan history with filtering
-- `GET /api/v1/scans/{id}` — individual scan results with findings
-- `GET /api/v1/performance` — cache stats, pool info, system metrics
-- `GET /health` — deep health check (DB + Redis connectivity)
-- `DELETE /admin/cache` — admin cache eviction endpoint
+Changed
 
-#### Authentication & Authorization
-- JWT-based authentication (HS256, configurable expiry)
-- API key authentication via `X-API-Key` header
-- SHA-256 hashed API key storage (raw key shown once)
-- Tier-based rate limiting (free / basic / premium / enterprise)
-- Admin role with separate password-based access
+- The summary of a scan without findings is `No findings` instead of
+  `No vulnerabilities found - SAFE [OK]`, and ends with
+  `(Slither did not run; pattern checks only)` when Slither gave no result.
+- `X-XSS-Protection` is sent as `0`.
+- The gauge `blockscope_active_authenticated_requests` is renamed to
+  `blockscope_active_requests_with_api_key_header`; it counts requests that
+  carry the header, whether or not the key is valid.
 
-#### Database
-- PostgreSQL 15 with SQLAlchemy ORM
-- Alembic migration system with indexed columns
-- Optimized queries with pagination helpers (`paginate`, `get_by_id`)
-- Connection pooling with `pool_pre_ping` health checks
-- Transactional integrity for scan result persistence
+Added
 
-#### Redis Integration
-- Centralized Redis manager with connection pooling
-- Two-tier caching (in-memory LRU + Redis distributed cache)
-- Sliding-window rate limiting with Redis-backed counters
-- Graceful degradation when Redis is unavailable
-- Rate limit headers on all responses (`X-RateLimit-*`)
+- `python -m app.manage` to create, list and revoke API keys.
+- `scripts/smoke_test.py`.
 
-#### Frontend
-- React SPA with Vite build system
-- Code splitting via `React.lazy` + `Suspense`
-- Manual Vite chunk splitting (App 31.9 kB, react-vendor 192.9 kB gzip)
-- Service worker with cache-first shell strategy
-- PWA manifest for installable experience
-- Web Vitals monitoring (CLS, FID, FCP, LCP, TTFB)
+Removed
 
-#### Monitoring & Observability
-- Prometheus metrics endpoint with Grafana dashboard
-- Structured JSON logging with rotating file handler
-- `PerformanceTimer` context manager for operation profiling
-- GZip response compression middleware
+- Settings and pinned packages for features that were never implemented
+  (JWT, password hashing, e-mail, Celery, Sentry, admin account and others).
+  `SECRET_KEY` and `JWT_SECRET_KEY` are no longer required.
+- Unused helpers (`sanitize_html`, `SQLValidator`, the `@rate_limit`
+  decorator, `app/core/settings.py`) and the empty `ml` package.
+- Documents that described features the code does not have.
+- `backend/analysis/tests` and `backend/cli/tests`, which were excluded from
+  the test run and did not pass.
 
-#### Documentation
-- API reference (`API_DOCUMENTATION.md`)
-- Architecture guide (`ARCHITECTURE.md`)
-- Deployment guide (`DEPLOYMENT.md`)
-- User guide (`USER_GUIDE.md`)
-- Troubleshooting guide (`TROUBLESHOOTING.md`)
-- Contributing guidelines (`CONTRIBUTING.md`)
-- Code of Conduct
+## 1.0.0 - 2026-05-20
 
-### Security
-- OWASP security headers on all responses (CSP, HSTS, X-Frame-Options, etc.)
-- Input validation for file uploads (size, extension, MIME type, content)
-- SQL injection prevention via SQLAlchemy parameterized queries
-- Path traversal prevention on file operations
-- Pre-commit hooks: `detect-private-key`, `detect-secrets`, `bandit`, `check-added-large-files`
-- Docker credential externalization (no hardcoded passwords)
-- Security policy with responsible disclosure process (`SECURITY.md`)
-
-### Infrastructure
-- Docker Compose development stack (PostgreSQL, Redis, backend, frontend)
-- Docker Compose production configuration with resource limits
-- Backend dev Dockerfile with hot-reload
-- Frontend dev Dockerfile with HMR
-- GitHub Actions CI/CD pipeline (`backend-ci.yml`)
-- Prometheus + Grafana monitoring stack (`docker-compose.monitoring.yml`)
-
-### Testing
-- 320+ unit and integration tests across 22 test files
-- Edge case and boundary testing (`test_edge_cases.py`)
-- Security testing (`test_security.py`)
-- Memory leak detection suite (`test_memory_leak.py`)
-- Performance profiling tests (`test_performance.py`)
-- End-to-end scan flow tests (`test_e2e.py`)
-- Locust load testing configuration (1 / 10 / 50 concurrent users)
-- Database integration tests with transactional rollback
-
-### Fixed
-- Resolved 15 pre-existing test failures:
-  - Added `app_instance` fixture alias for backward compatibility
-  - Fixed `@property` monkeypatch on `SlitherWrapper.available`
-  - Eliminated parse cache cross-test pollution via `clear_parse_cache()`
-- Hardened Docker Compose credentials (env-var references replace hardcoded values)
+The state of `main` before the changes above: FastAPI backend with scan
+endpoints, SQLAlchemy models and Alembic migrations for scans and findings,
+five source pattern checks, a Slither wrapper that compiled contracts
+without running detectors, Redis-backed caching and rate limiting, a React
+frontend, Docker images and Compose files.

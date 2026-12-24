@@ -17,11 +17,7 @@ import pytest
 os.environ["ENVIRONMENT"] = "testing"
 os.environ["TESTING"] = "True"
 os.environ["DATABASE_URL"] = "sqlite:///./test_api_endpoint.db"
-os.environ["SECRET_KEY"] = "test-secret-key-not-for-production-use-only"
-os.environ["JWT_SECRET_KEY"] = "test-jwt-secret-key-not-for-production-use-only"
-os.environ["RATE_LIMIT_ENABLED"] = "False"
 os.environ["LOG_FILE_ENABLED"] = "False"
-os.environ["ADMIN_PASSWORD"] = "testadmin123"
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 if str(BACKEND_DIR) not in sys.path:
@@ -71,7 +67,7 @@ _FAKE_RESULT = ScanResult(
     vulnerabilities_count=0,
     severity_breakdown={"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0},
     overall_score=100,
-    summary="No vulnerabilities found — SAFE [OK]",
+    summary="No findings",
 )
 
 
@@ -87,7 +83,9 @@ def test_root_returns_200():
 
 
 def test_api_info_returns_200():
-    resp = client.get("/api/v1/info")
+    # Operational endpoint: open in debug mode, key-gated otherwise.
+    with patch.object(sys.modules["app.main"].settings, "DEBUG", True):
+        resp = client.get("/api/v1/info")
     assert resp.status_code == 200
 
 

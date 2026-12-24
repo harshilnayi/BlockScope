@@ -11,7 +11,8 @@ before Finding is configured, otherwise mapper init raises
 InvalidRequestError: 'Scan' failed to locate a name.
 """
 
+from app.core.auth import APIKey  # scans.api_key_id references api_keys.id
 from app.models.scan import Scan
 from app.models.finding import Finding
 
-__all__ = ["Scan", "Finding"]
+__all__ = ["APIKey", "Scan", "Finding"]

@@ -42,6 +42,9 @@ class RedisManager:
         - ``connection_status`` property for health endpoints
     """
 
+    # Minimum seconds between reconnect attempts made by try_recover().
+    RECOVERY_INTERVAL: float = 10.0
+
     def __init__(self) -> None:
         self._redis: Optional[aioredis.Redis] = None
         self._available: bool = False
@@ -181,6 +184,26 @@ class RedisManager:
             self._last_error = str(exc)
             self._last_check = time.time()
             return False
+
+    async def try_recover(self) -> bool:
+        """
+        Re-check a connection that was marked unavailable.
+
+        Consumers call this when ``is_available`` is ``False``.  It pings
+        Redis at most once every ``RECOVERY_INTERVAL`` seconds so a Redis
+        outage does not add a network round trip to every request.
+
+        Returns:
+            ``True`` if Redis answered and is available again.
+        """
+        if self._redis is None:
+            return False
+        if time.time() - self._last_check < self.RECOVERY_INTERVAL:
+            return False
+        recovered = await self.ping()
+        if recovered:
+            logger.info("Redis connection recovered")
+        return recovered
 
     async def health(self) -> dict:
         """

@@ -43,8 +43,10 @@ APP_UPTIME = Gauge(
     "Application uptime in seconds"
 )
 
-# Active authenticated requests
-active_authenticated_requests = Gauge(
-    "blockscope_active_authenticated_requests",
-    "Currently active authenticated (API-key bearing) requests",
+# In-flight requests that carry an X-API-Key header.  The header is counted
+# when the request arrives, before the key is checked, so this includes
+# requests whose key turns out to be invalid.
+requests_with_api_key_header = Gauge(
+    "blockscope_active_requests_with_api_key_header",
+    "In-flight requests that carry an X-API-Key header (the key is not validated here)",
 )

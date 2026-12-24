@@ -81,8 +81,8 @@ contract VulnerableBank {
 
 @pytest.fixture
 def sample_sol_path():
-    """Path to CLI test sample.sol."""
-    return Path("backend/cli/tests/sample.sol")
+    """Path to the sample contract used by the CLI tests."""
+    return Path(__file__).resolve().parent / "fixtures" / "sample.sol"
 
 
 @pytest.fixture
@@ -160,7 +160,7 @@ contract Test {
 }
 """)
 
-    print(f"\n🧪 Testing CLI scan on: {test_contract}")
+    print(f"\nTesting CLI scan on: {test_contract}")
 
     # Run CLI command
     result = subprocess.run(
@@ -189,12 +189,11 @@ contract Test {
 
 def test_cli_scan_with_sample_sol(sample_sol_path):
     """
-    TEST 1 (Variant): Test CLI with the actual sample.sol if it exists.
+    TEST 1 (Variant): Test CLI with the sample.sol fixture.
     """
-    if not sample_sol_path.exists():
-        pytest.skip(f"Sample contract not found at {sample_sol_path}")
+    assert sample_sol_path.exists(), f"fixture missing: {sample_sol_path}"
 
-    print(f"\n🧪 Testing CLI scan on sample.sol: {sample_sol_path}")
+    print(f"\nTesting CLI scan on sample.sol: {sample_sol_path}")
 
     # Run CLI command
     result = subprocess.run(
@@ -222,7 +221,7 @@ def test_cli_help_command():
     """
     TEST 1 (Bonus): Test that CLI help works.
     """
-    print("\n🧪 Testing CLI help command")
+    print("\nTesting CLI help command")
 
     result = subprocess.run(
         [sys.executable, "-m", "backend.cli.main", "--help"],
@@ -254,7 +253,7 @@ def test_fastapi_health_check(test_client):
     """
     TEST 2 (Setup): Test that FastAPI health check works.
     """
-    print("\n🧪 Testing FastAPI health check")
+    print("\nTesting FastAPI health check")
 
     response = test_client.get("/health")
 
@@ -281,7 +280,7 @@ def test_fastapi_scan_endpoint_simple(test_client, test_contract_code):
     2. Response is 200
     3. Response contains findings, score, summary
     """
-    print("\n🧪 Testing FastAPI /api/v1/scan endpoint")
+    print("\nTesting FastAPI /api/v1/scan endpoint")
 
     # Prepare request
     request_data = {
@@ -330,7 +329,7 @@ def test_fastapi_scan_endpoint_with_findings(test_client, vulnerable_contract_co
 
     This ensures the API properly handles contracts with findings.
     """
-    print("\n🧪 Testing FastAPI scan with vulnerable contract")
+    print("\nTesting FastAPI scan with vulnerable contract")
 
     request_data = {
         "source_code": vulnerable_contract_code,
@@ -369,7 +368,7 @@ def test_fastapi_scan_endpoint_validation(test_client):
     """
     TEST 2 (Bonus): Test that FastAPI validates input properly.
     """
-    print("\n🧪 Testing FastAPI input validation")
+    print("\nTesting FastAPI input validation")
 
     # Test 1: Missing required field
     invalid_request = {
@@ -403,7 +402,7 @@ def test_fastapi_scan_endpoint_response_format(test_client, test_contract_code):
     """
     TEST 2 (Bonus): Verify complete response format matches ScanResult model.
     """
-    print("\n🧪 Testing FastAPI response format")
+    print("\nTesting FastAPI response format")
 
     request_data = {
         "source_code": test_contract_code,
@@ -455,7 +454,7 @@ def test_end_to_end_flow_complete(test_client, test_contract_code):
     2. Submit contract for scanning
     3. Verify results
     """
-    print("\n🧪 Testing complete end-to-end flow")
+    print("\nTesting complete end-to-end flow")
 
     # Step 1: Health check
     print("   Step 1: Health check...")
@@ -501,7 +500,7 @@ def test_all_components_integrated():
     """
     High-level test that verifies all components can be imported and work together.
     """
-    print("\n🧪 Testing component integration")
+    print("\nTesting component integration")
 
     # Test imports
     from analysis import AnalysisOrchestrator, ScanRequest, ScanResult

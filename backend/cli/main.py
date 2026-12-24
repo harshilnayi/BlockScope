@@ -46,8 +46,10 @@ def scan(contract_file, output, contract_name):
             source_code=source_code, contract_name=contract_name, file_path=str(file_path)
         )
 
-        # 4. Initialize orchestrator and run scan
-        orchestrator = AnalysisOrchestrator(rules=[])  # YOU will provide rules
+        # 4. Initialize orchestrator and run scan.  No VulnerabilityRule
+        #    objects are registered; findings come from Slither's detectors
+        #    (when solc is installed) and the source pattern checks.
+        orchestrator = AnalysisOrchestrator(rules=[])
         result = orchestrator.analyze(request)
 
         # 5. Format and print output

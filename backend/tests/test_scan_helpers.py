@@ -15,10 +15,7 @@ import pytest
 os.environ.setdefault("ENVIRONMENT", "testing")
 os.environ.setdefault("TESTING", "True")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test.db")
-os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production-use-only")
-os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-not-for-production-use-only")
 os.environ.setdefault("LOG_FILE_ENABLED", "False")
-os.environ.setdefault("ADMIN_PASSWORD", "testadmin123")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
@@ -31,9 +28,6 @@ from app.routers.scan import (  # noqa: E402
     _build_scan_record,
     _scan_record_to_response,
     _sanitize_source,
-    _api_key_dep,
-    _conditional_rate_limit,
-    SECURITY_ENABLED,
 )
 from analysis.models import Finding as PydanticFinding, ScanResult  # noqa: E402
 from app.schemas.scan_schema import ScanResponse  # noqa: E402
@@ -202,37 +196,20 @@ class TestScanRecordToResponse:
 
 
 # ══════════════════════════════════════════════════════════════
-# _sanitize_source (no-security path)
+# _sanitize_source
 # ══════════════════════════════════════════════════════════════
 
 class TestSanitizeSource:
 
-    def test_returns_unchanged_without_security(self):
-        if SECURITY_ENABLED:
-            pytest.skip("Security is enabled — this tests the no-security path")
+    def test_plain_input_is_unchanged(self):
         src, name = _sanitize_source("contract A {}", "MyContract")
         assert src == "contract A {}"
         assert name == "MyContract"
 
+    def test_control_characters_are_removed_from_source(self):
+        src, _ = _sanitize_source("contract A {}\x00\x07", "A")
+        assert src == "contract A {}"
 
-# ══════════════════════════════════════════════════════════════
-# _api_key_dep / _conditional_rate_limit
-# ══════════════════════════════════════════════════════════════
-
-class TestHelperFunctions:
-
-    def test_api_key_dep_returns_callable(self):
-        dep = _api_key_dep()
-        assert callable(dep)
-
-    def test_conditional_rate_limit_returns_callable(self):
-        decorator = _conditional_rate_limit(per_minute=5)
-        # Should return a callable (decorator or lambda)
-        assert callable(decorator)
-
-    def test_conditional_rate_limit_decorator_passes_through(self):
-        decorator = _conditional_rate_limit(per_minute=5)
-        def my_func():
-            return "hello"
-        result = decorator(my_func)
-        assert callable(result)
+    def test_contract_name_is_reduced_to_a_base_name(self):
+        _, name = _sanitize_source("contract A {}", "../../etc/<b>passwd")
+        assert name == "bpasswd"
