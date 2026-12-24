@@ -3,6 +3,7 @@ BlockScope Configuration Module
 Handles all environment variables with validation using Pydantic Settings
 """
 
+import ipaddress
 import os
 import secrets
 from functools import lru_cache
@@ -182,6 +183,33 @@ class Settings(BaseSettings):
         default=5000, description="API key rate limit per day"
     )
     RATE_LIMIT_BURST: conint(ge=0) = Field(default=10, description="Burst allowance")
+
+    # Reverse proxies whose X-Forwarded-For header is honoured when resolving
+    # the client address.  Empty (the default) means the header is ignored
+    # and the TCP peer address is used.
+    TRUSTED_PROXIES: List[str] = Field(
+        default=[],
+        description="IP addresses or CIDR ranges of trusted reverse proxies (JSON array)",
+    )
+
+    @validator("TRUSTED_PROXIES", pre=True)
+    def parse_trusted_proxies(cls, v):
+        """Accept a comma-separated string as well as a list."""
+        if isinstance(v, str):
+            return [item.strip() for item in v.split(",") if item.strip()]
+        return v
+
+    @validator("TRUSTED_PROXIES")
+    def validate_trusted_proxies(cls, v):
+        """Reject entries that are not an IP address or CIDR range."""
+        for entry in v:
+            try:
+                ipaddress.ip_network(entry, strict=False)
+            except ValueError as exc:
+                raise ValueError(
+                    f"TRUSTED_PROXIES entry {entry!r} is not an IP address or CIDR range"
+                ) from exc
+        return v
 
     # ==================== File Upload Configuration ====================
     MAX_UPLOAD_SIZE: conint(gt=0) = Field(

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from app.core.config import settings
+from app.core.network import get_client_ip
 from fastapi import Request, Response, UploadFile
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
@@ -405,11 +406,9 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         # Record start time
         start_time = time.time()
 
-        # Get client info
-        client_ip = request.client.host if request.client else "unknown"
-        forwarded_for = request.headers.get("X-Forwarded-For")
-        if forwarded_for:
-            client_ip = forwarded_for.split(",")[0].strip()
+        # Client address: X-Forwarded-For is only read from trusted proxies,
+        # so a caller cannot write an arbitrary address into the log.
+        client_ip = get_client_ip(request)
 
         # Process request
         try:
