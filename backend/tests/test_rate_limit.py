@@ -34,7 +34,12 @@ from starlette.requests import Request
 from app.core import rate_limit as rate_limit_module
 from app.core.config import Settings, settings
 from app.core.network import get_client_ip
-from app.core.rate_limit import RateLimiter, RateLimitMiddleware, _InMemoryRateLimiter
+from app.core.rate_limit import (
+    RateLimiter,
+    RateLimitMiddleware,
+    _InMemoryRateLimiter,
+    address_bucket,
+)
 from app.core.redis import redis_manager
 
 ANON_LIMITS = {"per_minute": 3, "per_hour": 1000, "per_day": 10000}
@@ -636,7 +641,41 @@ class TestMiddlewareIdentity:
         codes = [client.get("/health/../ping").status_code for _ in range(5)]
         assert codes.count(429) == 2
 
-    @pytest.mark.parametrize("host", ["x/health?", "x/health#", "x/docs?", "x/metrics?"])
+    def test_metrics_is_not_exempt(self):
+        """
+        /metrics validates an API key.  If it were exempt, it could be used
+        to try keys without ever being limited.
+        """
+        assert "/metrics" not in RateLimitMiddleware.EXEMPT_PATHS
+
+    def test_ipv6_addresses_in_one_64_share_a_bucket(self):
+        """A client that owns a /64 cannot get a new allowance per address."""
+        codes = [
+            build_app(no_keys, peer=f"2001:db8:1:2::{index:x}").get("/ping").status_code
+            for index in range(1, 6)
+        ]
+        assert codes == [200, 200, 200, 429, 429]
+
+    def test_ipv6_addresses_in_different_64s_are_separate(self):
+        for index in range(1, 6):
+            client = build_app(no_keys, peer=f"2001:db8:1:{index:x}::1")
+            assert client.get("/ping").status_code == 200
+
+    @pytest.mark.parametrize(
+        "address,bucket",
+        [
+            ("203.0.113.5", "203.0.113.5"),
+            ("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::/64"),
+            ("2001:db8:1:2::1", "2001:db8:1:2::/64"),
+            ("::ffff:203.0.113.5", "203.0.113.5"),
+            ("::1", "::/64"),
+            ("unknown", "unknown"),
+        ],
+    )
+    def test_address_bucket(self, address, bucket):
+        assert address_bucket(address) == bucket
+
+    @pytest.mark.parametrize("host", ["x/health?", "x/health#", "x/docs?", "x/redoc?"])
     def test_host_header_cannot_make_a_request_look_exempt(self, host):
         """
         ``request.url`` is rebuilt from the Host header.  With

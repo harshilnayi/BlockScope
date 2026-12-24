@@ -11,6 +11,7 @@ Who is being limited:
       validate, is limited per client address with the anonymous limits.
     - The client address is the TCP peer.  ``X-Forwarded-For`` is read only
       when the peer is listed in ``TRUSTED_PROXIES`` (see ``app.core.network``).
+    - IPv6 clients are counted per /64 network, not per address.
 
 Storage:
     - Primary: one Redis sorted set per identifier and window (minute, hour,
@@ -24,6 +25,7 @@ Storage:
 """
 
 import collections
+import ipaddress
 import logging
 import threading
 import time
@@ -397,6 +399,27 @@ class RateLimitIdentity:
 KeyLookup = Callable[[str, str], Optional[Tuple[int, str]]]
 
 
+def address_bucket(client_ip: str) -> str:
+    """
+    Name the rate limit bucket for a client address.
+
+    An IPv4 address is its own bucket.  An IPv6 subscriber is normally
+    given a whole /64 and can use any address in it, so all addresses of
+    one /64 share a bucket; counted per address, such a client would get a
+    fresh allowance with every new source address.  An IPv4-mapped IPv6
+    address (``::ffff:203.0.113.5``) is counted as the IPv4 address.
+    """
+    try:
+        address = ipaddress.ip_address(client_ip)
+    except ValueError:
+        return client_ip
+    if address.version == 4:
+        return str(address)
+    if address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    return str(ipaddress.IPv6Network((int(address), 64), strict=False))
+
+
 def lookup_api_key(raw_key: str, client_ip: str) -> Optional[Tuple[int, str]]:
     """
     Check a presented API key against the database.
@@ -423,8 +446,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     Checks rate limits before processing requests.
     """
 
-    # Paths that are never limited (liveness probes and static API docs).
-    EXEMPT_PATHS = frozenset({"/health", "/metrics", "/docs", "/redoc", "/openapi.json"})
+    # Paths that are never limited (the health check and the API docs).
+    # /metrics is not on the list: it checks an API key, and an exempt path
+    # that checks keys would be an unthrottled key-guessing endpoint.
+    EXEMPT_PATHS = frozenset({"/health", "/docs", "/redoc", "/openapi.json"})
 
     def __init__(
         self,
@@ -464,7 +489,9 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                     api_key_id=key_id,
                 )
 
-        return RateLimitIdentity(identifier=f"ip:{client_ip}", limits=get_rate_limits(None))
+        return RateLimitIdentity(
+            identifier=f"ip:{address_bucket(client_ip)}", limits=get_rate_limits(None)
+        )
 
     async def dispatch(self, request: Request, call_next: Callable) -> Response:
         """
@@ -481,7 +508,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if not self.enabled:
             return await call_next(request)
 
-        # Skip for health checks and metrics.  The path is taken from the
+        # Skip for the health check and the API docs.  The path is taken from the
         # ASGI scope, which is what the router matches on.  ``request.url``
         # is rebuilt from the Host header, so a client that sends
         # ``Host: x/health?`` could otherwise make any request look exempt.
