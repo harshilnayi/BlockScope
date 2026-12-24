@@ -636,6 +636,18 @@ class TestMiddlewareIdentity:
         codes = [client.get("/health/../ping").status_code for _ in range(5)]
         assert codes.count(429) == 2
 
+    @pytest.mark.parametrize("host", ["x/health?", "x/health#", "x/docs?", "x/metrics?"])
+    def test_host_header_cannot_make_a_request_look_exempt(self, host):
+        """
+        ``request.url`` is rebuilt from the Host header.  With
+        ``Host: x/health?`` its path reads ``/health`` while the request is
+        routed to ``/ping``, so the exemption check must not use it.
+        """
+        client = build_app(no_keys)
+        codes = [client.get("/ping", headers={"Host": host}).status_code for _ in range(5)]
+        assert codes.count(200) <= 3
+        assert codes[-1] != 200
+
     def test_limited_response_shape(self):
         client = build_app(no_keys)
         statuses(client, 3)
@@ -738,6 +750,14 @@ class TestRealApplication:
             for _ in range(5)
         ]
         assert codes == [401, 401, 401, 429, 429]
+
+    def test_host_header_cannot_bypass_the_limit(self, real_app_client):
+        codes = [
+            real_app_client.get("/api/v1/scans", headers={"Host": "x/health?"}).status_code
+            for _ in range(5)
+        ]
+        assert codes.count(200) <= 3
+        assert codes[-1] != 200
 
     def test_scan_endpoint_is_limited(self, real_app_client):
         payload = {"source_code": VALID_SOL, "contract_name": "Limited"}

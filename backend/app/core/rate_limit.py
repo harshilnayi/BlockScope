@@ -481,8 +481,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if not self.enabled:
             return await call_next(request)
 
-        # Skip for health checks and metrics
-        if request.url.path in self.EXEMPT_PATHS:
+        # Skip for health checks and metrics.  The path is taken from the
+        # ASGI scope, which is what the router matches on.  ``request.url``
+        # is rebuilt from the Host header, so a client that sends
+        # ``Host: x/health?`` could otherwise make any request look exempt.
+        if request.scope["path"] in self.EXEMPT_PATHS:
             return await call_next(request)
 
         identity = await self._resolve_identity(request)

@@ -31,7 +31,10 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         """Add security headers to response"""
         response = await call_next(request)
 
-        docs_request = request.url.path.startswith("/docs") or request.url.path.startswith("/redoc")
+        # The routed path, not request.url.path: the latter is rebuilt from
+        # the Host header, which the client controls.
+        path = request.scope["path"]
+        docs_request = path.startswith("/docs") or path.startswith("/redoc")
 
         # Prevent clickjacking attacks
         response.headers["X-Frame-Options"] = "DENY"
