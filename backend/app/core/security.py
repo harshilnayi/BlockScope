@@ -21,7 +21,6 @@ from starlette.types import ASGIApp
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     """
     Add security headers to all responses.
-    Implements OWASP security best practices.
     """
 
     def __init__(self, app: ASGIApp):
@@ -42,8 +41,11 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         # Prevent MIME type sniffing
         response.headers["X-Content-Type-Options"] = "nosniff"
 
-        # Enable XSS protection in older browsers
-        response.headers["X-XSS-Protection"] = "1; mode=block"
+        # Switch off the legacy browser XSS filter.  Current browsers have
+        # removed it, and its blocking mode could be turned against a page in
+        # the ones that still have it, so the OWASP Secure Headers Project
+        # recommends "0" over "1; mode=block".
+        response.headers["X-XSS-Protection"] = "0"
 
         # Referrer policy
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
@@ -88,9 +90,9 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         # Permissions Policy (formerly Feature Policy)
         response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
 
-        # Remove server information
-        if "Server" in response.headers:
-            del response.headers["Server"]
+        # The "Server" header cannot be removed here: uvicorn adds it after
+        # the application has sent its response.  uvicorn is started with
+        # --no-server-header instead.
 
         return response
 

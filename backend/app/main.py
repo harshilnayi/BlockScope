@@ -28,7 +28,7 @@ from app.metrics import (
     REQUEST_COUNT,
     REQUEST_LATENCY,
     ACTIVE_REQUESTS,
-    active_authenticated_requests,
+    requests_with_api_key_header,
     CACHE_HITS,
     CACHE_MISSES,
     APP_UPTIME,
@@ -249,8 +249,10 @@ app = FastAPI(
         "delegatecall, unchecked low-level calls)."
     ),
     version=settings.APP_VERSION,
+    # ENABLE_API_DOCS=False removes the schema as well as the two viewers.
     docs_url="/docs" if settings.ENABLE_API_DOCS else None,
     redoc_url="/redoc" if settings.ENABLE_API_DOCS else None,
+    openapi_url="/openapi.json" if settings.ENABLE_API_DOCS else None,
     lifespan=lifespan,
 )
 
@@ -302,10 +304,10 @@ async def log_requests(request: Request, call_next):
 
     logger.info("→ %s %s", request.method, request.url.path)
 
-    # Track authenticated users via API key header
+    # Count requests that present an API key header (valid or not)
     api_key = request.headers.get("X-API-Key")
     if api_key:
-        active_authenticated_requests.inc()
+        requests_with_api_key_header.inc()
 
     response = await call_next(request)
 
@@ -340,7 +342,7 @@ async def log_requests(request: Request, call_next):
     ACTIVE_REQUESTS.dec()
 
     if api_key:
-        active_authenticated_requests.dec()
+        requests_with_api_key_header.dec()
 
     return response
 
@@ -512,17 +514,12 @@ async def invalidate_cache(
 
     Useful after deploying new analysis rules or Slither upgrades.
     In debug mode this endpoint is open for local development.
-    In non-debug environments a valid API key is required.
+    In non-debug environments a valid API key is required
+    (``require_operator_key`` answers 401 without one).
 
     Returns:
         Dict with number of entries cleared.
     """
-    if not settings.DEBUG and not api_key:  # pragma: no cover - security modules missing
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Cache invalidation is disabled outside debug mode.",
-        )
-
     try:
         from analysis.cache import analysis_cache
         from analysis.slither_wrapper import SlitherWrapper
@@ -554,8 +551,12 @@ async def invalidate_cache(
             "message": "All caches cleared successfully",
         }
     except Exception as exc:
+        # The exception text goes to the log, not to the caller.
         logger.error("Cache invalidation failed", exc_info=exc)
-        return {"error": str(exc)}
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Cache invalidation failed.",
+        ) from exc
 
 
 # ----------------------------------------------
@@ -608,4 +609,6 @@ if __name__ == "__main__":  # pragma: no cover
         # With uvicorn's default, any connection from 127.0.0.1 could set
         # its own client address through that header.
         proxy_headers=False,
+        # Do not announce the server software in a "Server" response header.
+        server_header=False,
     )

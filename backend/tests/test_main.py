@@ -155,6 +155,17 @@ class TestCacheInvalidationEndpoint:
             resp = client.post("/api/v1/cache/invalidate")
         assert resp.status_code == 401
 
+    def test_failure_is_reported_without_exception_text(self):
+        from analysis.cache import analysis_cache
+
+        with patch.object(sys.modules["app.main"].settings, "DEBUG", True), patch.object(
+            analysis_cache, "clear", side_effect=RuntimeError("redis://cache.internal:6379 refused")
+        ):
+            resp = client.post("/api/v1/cache/invalidate")
+        assert resp.status_code == 500
+        assert "cache.internal" not in resp.text
+        assert resp.json() == {"detail": "Cache invalidation failed."}
+
 
 # ══════════════════════════════════════════════════════════════
 # Debug endpoints (DEBUG=True)

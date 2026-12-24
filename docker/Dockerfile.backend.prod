@@ -53,4 +53,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
 
 # --no-proxy-headers: X-Forwarded-For is handled by the application
 # (TRUSTED_PROXIES), not by uvicorn.
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4", "--no-proxy-headers"]
+# --no-server-header: do not send "Server: uvicorn".
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4", "--no-proxy-headers", "--no-server-header"]

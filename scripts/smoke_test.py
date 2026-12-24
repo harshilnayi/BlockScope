@@ -10,7 +10,8 @@ Uses only the standard library, so it runs anywhere Python 3.9+ does:
 What it checks:
 
   1. /health answers and reports the database as reachable (with
-     --expect-redis, Redis too).
+     --expect-redis, Redis too).  The response carries the security headers
+     and no Server header.
   2. Scanning the vulnerable fixture contract returns the reentrancy finding
      of the source pattern checks.  With --expect-slither it must also
      return Slither's own reentrancy-eth finding (needs solc on the server).
@@ -20,7 +21,8 @@ What it checks:
   5. With --api-key: the key is accepted, a scan made with it is hidden from
      callers without the key, and only the key can delete it.
   6. With --check-rate-limit: requests beyond the anonymous limit get 429,
-     and adding a made-up X-API-Key header does not lift the limit.  This
+     and a made-up X-API-Key header, a spoofed X-Forwarded-For header or a
+     Host header that names an exempt path does not lift the limit.  This
      sends many requests; the caller's address stays limited for up to a
      minute afterwards.
 
@@ -122,8 +124,19 @@ def main() -> int:
     source = FIXTURE.read_text(encoding="utf-8")
 
     # 1. Health
-    status, health, _ = call(base, "GET", "/health")
+    status, health, health_headers = call(base, "GET", "/health")
     check(status == 200, "GET /health returns 200", (status, health))
+    check(
+        "server" not in health_headers,
+        "the response has no Server header",
+        f"{health_headers.get('server')!r} (was uvicorn started with --no-server-header?)",
+    )
+    missing = [
+        name
+        for name in ("x-frame-options", "x-content-type-options", "content-security-policy")
+        if name not in health_headers
+    ]
+    check(not missing, "the response carries the security headers", missing)
     check(
         isinstance(health, dict) and health.get("database") == "ok",
         "health reports the database as ok",
@@ -235,6 +248,11 @@ def main() -> int:
                 limited_after = count
                 print(f"      429 after {count - 1} accepted requests: {payload}")
                 check("retry-after" in headers, "429 response carries Retry-After")
+                check(
+                    "x-frame-options" in headers,
+                    "429 response carries the security headers",
+                    sorted(headers),
+                )
                 break
         check(limited_after is not None, f"anonymous requests are limited within {args.max_requests}")
 
@@ -249,6 +267,15 @@ def main() -> int:
             status == 429,
             "a spoofed X-Forwarded-For header does not lift the limit",
             f"{status} (was uvicorn started with --no-proxy-headers?)",
+        )
+        # request.url is rebuilt from the Host header; "/health" is exempt.
+        status, _payload, _ = call(
+            base, "GET", "/api/v1/scans?limit=1", headers={"Host": "x/health?"}
+        )
+        check(
+            status != 200,
+            "a Host header that names an exempt path does not lift the limit",
+            status,
         )
 
     print()

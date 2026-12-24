@@ -146,6 +146,36 @@ class TestHealthHelpers:
         assert result.status_code == 503
         assert b"not_ready" in result.body
 
+    def test_readiness_publishes_statuses_without_details(self):
+        """Driver error text and host figures go to the log, not to the caller."""
+        import json
+
+        failing = {"status": "error", "detail": "Error 61 connecting to db.internal:5432"}
+        disk = {"status": "ok", "percent_used": 41.5, "free_gb": 120.3, "path": "/"}
+        memory = {"status": "ok", "percent_used": 63.0, "available_mb": 2048.0}
+        timing = {"status": "healthy", "response_time_ms": 0.01}
+
+        with patch.object(health, "check_database", return_value=failing), patch.object(
+            health, "check_redis", return_value=failing
+        ), patch.object(health, "check_disk", return_value=disk), patch.object(
+            health, "check_memory", return_value=memory
+        ), patch.object(
+            health, "check_response_time", return_value=timing
+        ):
+            result = health.readiness()
+
+        assert result.status_code == 503
+        assert json.loads(result.body) == {
+            "status": "not_ready",
+            "checks": {
+                "database": {"status": "error"},
+                "redis": {"status": "error"},
+                "disk": {"status": "ok"},
+                "memory": {"status": "ok"},
+                "response_time": {"status": "healthy"},
+            },
+        }
+
     def test_startup_endpoint_states(self):
         with patch.object(health, "startup_complete", False):
             starting = health.startup()

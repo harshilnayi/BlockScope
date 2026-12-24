@@ -92,7 +92,7 @@ source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 cp .env.example .env.development   # SQLite database in ./blockscope.db
 alembic upgrade head               # create the tables
-uvicorn app.main:app --port 8000 --no-proxy-headers
+uvicorn app.main:app --port 8000 --no-proxy-headers --no-server-header
 ```
 
 To get Slither findings as well, install a compiler once (this downloads
