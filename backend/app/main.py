@@ -212,7 +212,7 @@ async def lifespan(app: FastAPI):
 
     if settings.DEBUG and SECURITY_ENABLED:  # pragma: no cover
         try:
-            from app.core.settings import print_config_summary  # type: ignore[attr-defined]
+            from app.core.config import print_config_summary
             print_config_summary()
         except Exception:
             pass

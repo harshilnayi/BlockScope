@@ -1,6 +1,7 @@
 """
 BlockScope Security Middleware
-Implements security headers, file validation, XSS protection, and more
+Response security headers, upload validation, input normalisation, request
+logging and CORS setup.
 """
 
 import re
@@ -260,7 +261,11 @@ class FileValidator:
 
 class InputSanitizer:
     """
-    Sanitize user input to prevent XSS and injection attacks.
+    Normalise user-supplied strings before they are stored.
+
+    This strips control characters and reduces file names to a safe base
+    name.  It does not escape HTML: responses are JSON, and escaping for
+    display is the job of whatever renders them.
     """
 
     @staticmethod
@@ -294,28 +299,6 @@ class InputSanitizer:
         return text
 
     @staticmethod
-    def sanitize_html(text: str) -> str:
-        """
-        Remove HTML tags and escape special characters.
-
-        Args:
-            text: Input text with potential HTML
-
-        Returns:
-            str: Sanitized text without HTML
-        """
-        # Remove HTML tags
-        text = re.sub(r"<[^>]+>", "", text)
-
-        # Escape special characters
-        replacements = {"<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#x27;", "/": "&#x2F;"}
-
-        for old, new in replacements.items():
-            text = text.replace(old, new)
-
-        return text
-
-    @staticmethod
     def sanitize_filename(filename: str) -> str:
         """
         Sanitize filename to prevent path traversal.
@@ -341,48 +324,6 @@ class InputSanitizer:
             filename = name[: 255 - len(ext)] + ext
 
         return filename
-
-
-# ==================== SQL Injection Prevention ====================
-
-
-class SQLValidator:
-    """
-    Validate input to prevent SQL injection.
-    Note: Always use parameterized queries (SQLAlchemy ORM does this by default)
-    """
-
-    @staticmethod
-    def is_safe_order_by(field: str, allowed_fields: List[str]) -> bool:
-        """
-        Validate ORDER BY field to prevent SQL injection.
-
-        Args:
-            field: Field name
-            allowed_fields: List of allowed field names
-
-        Returns:
-            bool: True if safe
-        """
-        # Remove direction indicators
-        field = field.lower().replace(" asc", "").replace(" desc", "").strip()
-
-        # Check if field is in allowed list
-        return field in [f.lower() for f in allowed_fields]
-
-    @staticmethod
-    def validate_identifier(identifier: str) -> bool:
-        """
-        Validate SQL identifier (table/column name).
-
-        Args:
-            identifier: Identifier to validate
-
-        Returns:
-            bool: True if valid
-        """
-        # Allow only alphanumeric and underscore
-        return bool(re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", identifier))
 
 
 # ==================== Request Logging Middleware ====================
@@ -478,43 +419,3 @@ def setup_security_middleware(app) -> None:
 
     # Add CORS
     setup_cors(app)
-
-
-# ==================== Usage Example ====================
-"""
-# In main.py:
-
-from fastapi import FastAPI, UploadFile, File
-from app.core.security import (
-    setup_security_middleware,
-    FileValidator,
-    InputSanitizer
-)
-
-app = FastAPI()
-
-# Setup security
-setup_security_middleware(app)
-
-# Use in endpoints
-file_validator = FileValidator()
-
-@app.post("/upload")
-async def upload_file(file: UploadFile = File(...)):
-    # Validate file
-    is_valid, error = await file_validator.validate_file(file)
-    if not is_valid:
-        raise HTTPException(400, detail=error)
-
-    # Process file...
-    return {"message": "File uploaded successfully"}
-
-@app.post("/search")
-async def search(query: str):
-    # Sanitize input
-    safe_query = InputSanitizer.sanitize_string(query, max_length=100)
-    safe_query = InputSanitizer.sanitize_html(safe_query)
-
-    # Use safe_query...
-    return {"results": []}
-"""
