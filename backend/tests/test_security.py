@@ -31,9 +31,6 @@ os.environ.setdefault("ENVIRONMENT", "testing")
 os.environ.setdefault("TESTING", "True")
 os.environ.setdefault("DEBUG", "False")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_security.db")
-os.environ.setdefault("SECRET_KEY", "test-secret-key-security-suite-only")
-os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-security-only")
-os.environ.setdefault("ADMIN_PASSWORD", "testadmin123")
 
 # ---------------------------------------------------------------------------
 # Fixtures

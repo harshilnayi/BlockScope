@@ -19,10 +19,7 @@ from pydantic import ValidationError
 os.environ.setdefault("ENVIRONMENT", "testing")
 os.environ.setdefault("TESTING", "True")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_health_config.db")
-os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production-use-only")
-os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-not-for-production-use-only")
 os.environ.setdefault("LOG_FILE_ENABLED", "False")
-os.environ.setdefault("ADMIN_PASSWORD", "testadmin123")
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
@@ -30,15 +27,12 @@ if str(BACKEND_DIR) not in sys.path:
 
 import app.routers.health as health  # noqa: E402
 from app.core import config as config_module  # noqa: E402
-from app.core.config import Settings, generate_secure_key  # noqa: E402
+from app.core.config import Settings  # noqa: E402
 
 
 def _settings_kwargs(**overrides):
     base = {
         "DATABASE_URL": "sqlite:///./unit-test.db",
-        "SECRET_KEY": "x" * 40,
-        "JWT_SECRET_KEY": "y" * 40,
-        "ADMIN_PASSWORD": "strongadmin123",
         "ENVIRONMENT": "development",
         "REDIS_URL": "redis://localhost:6379/0",
     }
@@ -181,14 +175,26 @@ class TestConfigHelpers:
         assert settings.CORS_ALLOW_HEADERS == ["Authorization", "Content-Type"]
         assert settings.ALLOWED_EXTENSIONS == [".sol", ".vy"]
 
-    def test_settings_properties_and_secret_generation(self):
+    def test_settings_properties(self):
         settings = Settings(**_settings_kwargs())
 
         assert settings.is_development is True
         assert settings.is_production is False
-        assert settings.database_url_async == "sqlite:///./unit-test.db"
+        assert settings.database_url_sync == "sqlite:///./unit-test.db"
         assert settings.redis_url_str == "redis://localhost:6379/0"
-        assert isinstance(settings.generate_secret_key(), str)
+
+    def test_database_url_is_the_only_required_setting(self, monkeypatch):
+        """No secret is required: nothing in the application signs or encrypts."""
+        for name in ("SECRET_KEY", "JWT_SECRET_KEY", "ADMIN_PASSWORD"):
+            monkeypatch.delenv(name, raising=False)
+        settings = Settings(DATABASE_URL="sqlite:///./unit-test.db", _env_file=None)
+        assert settings.RATE_LIMIT_ENABLED is True
+        assert settings.TRUSTED_PROXIES == []
+
+    def test_missing_database_url_rejected(self, monkeypatch):
+        monkeypatch.delenv("DATABASE_URL", raising=False)
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None)
 
     def test_invalid_environment_rejected(self):
         with pytest.raises(ValidationError):
@@ -197,14 +203,6 @@ class TestConfigHelpers:
     def test_invalid_database_url_rejected(self):
         with pytest.raises(ValidationError):
             Settings(**_settings_kwargs(DATABASE_URL="mysql://localhost/db"))
-
-    def test_short_secret_rejected(self):
-        with pytest.raises(ValidationError):
-            Settings(**_settings_kwargs(SECRET_KEY="short"))
-
-    def test_invalid_jwt_algorithm_rejected(self):
-        with pytest.raises(ValidationError):
-            Settings(**_settings_kwargs(JWT_ALGORITHM="MD5"))
 
     def test_production_debug_and_wildcard_cors_rejected(self):
         with pytest.raises(ValueError):
@@ -225,11 +223,6 @@ class TestConfigHelpers:
                     CORS_ORIGINS=["*"],
                 )
             )
-
-    def test_generate_secure_key_helper(self):
-        key = generate_secure_key(32)
-        assert isinstance(key, str)
-        assert len(key) >= 32
 
     def test_print_config_summary(self, capsys):
         fake_settings = Settings(**_settings_kwargs())

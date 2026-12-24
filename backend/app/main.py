@@ -671,7 +671,7 @@ if __name__ == "__main__":  # pragma: no cover
 
     uvicorn.run(
         "main:app",
-        host=getattr(settings, "HOST", "0.0.0.0"),
+        host=getattr(settings, "HOST", "127.0.0.1"),
         port=getattr(settings, "PORT", 8000),
         reload=settings.DEBUG,
         log_level="debug" if settings.DEBUG else "info",

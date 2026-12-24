@@ -9,8 +9,6 @@ import os
 
 # Set test environment variables before any imports
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test.db")
-os.environ.setdefault("SECRET_KEY", "test-secret-key-for-testing-1234567890")
-os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-testing-1234567890")
 os.environ.setdefault("ENVIRONMENT", "testing")
 os.environ.setdefault("TESTING", "True")
 os.environ.setdefault("DEBUG", "false")

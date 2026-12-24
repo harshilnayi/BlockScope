@@ -19,10 +19,7 @@ os.environ.setdefault("TESTING", "True")
 os.environ.setdefault("DEBUG", "False")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test.db")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
-os.environ.setdefault("SECRET_KEY", "test-secret-key-not-for-production-use-only")
-os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-not-for-production-use-only")
 os.environ.setdefault("LOG_FILE_ENABLED", "False")
-os.environ.setdefault("ADMIN_PASSWORD", "testadmin123")
 
 # Ensure the backend directory is on the import path
 BACKEND_DIR = Path(__file__).resolve().parent.parent

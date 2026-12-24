@@ -17,10 +17,7 @@ import pytest
 os.environ["ENVIRONMENT"] = "testing"
 os.environ["TESTING"] = "True"
 os.environ["DATABASE_URL"] = "sqlite:///./test_api_endpoint.db"
-os.environ["SECRET_KEY"] = "test-secret-key-not-for-production-use-only"
-os.environ["JWT_SECRET_KEY"] = "test-jwt-secret-key-not-for-production-use-only"
 os.environ["LOG_FILE_ENABLED"] = "False"
-os.environ["ADMIN_PASSWORD"] = "testadmin123"
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
 if str(BACKEND_DIR) not in sys.path:

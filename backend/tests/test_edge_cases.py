@@ -35,9 +35,6 @@ os.environ.setdefault("ENVIRONMENT", "testing")
 os.environ.setdefault("TESTING", "True")
 os.environ.setdefault("DEBUG", "False")
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_edge_cases.db")
-os.environ.setdefault("SECRET_KEY", "test-secret-edge-cases-only")
-os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-edge-cases-only")
-os.environ.setdefault("ADMIN_PASSWORD", "testadmin123")
 
 # ---------------------------------------------------------------------------
 # Fixtures
