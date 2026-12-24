@@ -21,7 +21,7 @@ need no compiler and work on source that does not compile.
 
 | Title | Severity | What the pattern matches |
 |---|---|---|
-| Potential Reentrancy | critical | A line with a low-level `.call(` followed, within the next 8 lines, by an assignment to a name such as `balances`, `owner`, `allowance`, `locked` or `status` |
+| Potential Reentrancy | critical | A line with a low-level `.call(` followed, within the next 8 lines, by a line in which a name such as `balances`, `owner`, `allowance`, `locked` or `status` is followed by `=`. The pattern does not tell an assignment from a comparison (`==`, `>=`) and does not know where a function ends |
 | tx.origin Authentication | high | Any use of `tx.origin` |
 | Dangerous Self-Destruct | high | A call to `selfdestruct(` or `suicide(` |
 | Delegatecall Usage | high | A `.delegatecall(` member call |
@@ -48,10 +48,12 @@ Slither's impact is mapped to BlockScope's severity one level up: High
 becomes critical, Medium becomes high, Low becomes medium. The finding title
 is Slither's detector name.
 
-If `solc` is missing, the pragma does not match the installed compiler, or
-the contract does not compile, the Slither step is skipped, a warning is
-logged, and the response contains only the pattern-check findings. The
-response does not say which of the two happened.
+If `solc` is missing, the pragma does not match the installed compiler, the
+contract does not compile, or the run exceeds `SLITHER_TIMEOUT`, the Slither
+step is skipped, a warning is logged, and the response contains only the
+pattern-check findings. The `summary` text of the response then ends with
+`(Slither did not run; pattern checks only)`. There is no separate field for
+this, and the reason is only in the server log.
 
 ### Score
 
@@ -59,8 +61,10 @@ response does not say which of the two happened.
 
 The same issue can be reported by both sources under different titles (for
 example `reentrancy-eth` and `Potential Reentrancy`) and is then counted
-twice. A score of 100 means that neither source matched anything. It does
-not mean the contract is safe.
+twice. A score of 100 means that the checks that ran matched nothing; the
+summary is then `No findings`. It does not mean the contract is safe, and if
+Slither did not run it only means that five regular expressions did not
+match.
 
 ## Architecture
 
@@ -95,12 +99,18 @@ alembic upgrade head               # create the tables
 uvicorn app.main:app --port 8000 --no-proxy-headers --no-server-header
 ```
 
-To get Slither findings as well, install a compiler once (this downloads
-`solc` 0.8.20 from binaries.soliditylang.org into `~/.solc-select`):
+To get Slither findings as well, install a compiler once:
 
 ```bash
 python ../scripts/setup_solc.py 0.8.20
 ```
+
+The script downloads `solc` 0.8.20 from binaries.soliditylang.org into
+`~/.solc-select` and checks its SHA-256 against the published list. It also
+writes `0.8.20` to `~/.solc-select/global-version`. That file is shared with
+the `solc-select` tool, so the script changes the compiler version for every
+other project on the machine that uses `solc-select`. On macOS it downloads
+the amd64 build, which needs Rosetta on Apple silicon.
 
 Scan a contract:
 
@@ -142,9 +152,13 @@ Frontend: `http://localhost:5173`. API documentation:
 ### Check a running instance
 
 `scripts/smoke_test.py` uses only the standard library. It scans the
-vulnerable fixture contract and checks key handling, scan ownership and the
-rate limit. The Docker Build workflow runs it against the Compose stack on
-every pull request.
+vulnerable fixture contract and checks the response headers, key handling,
+scan ownership and the rate limit. The Docker Build workflow runs it against
+the `db`, `redis` and `backend` containers of the Compose file when a pull
+request or a push to `main` changes files under `docker/`, `backend/`,
+`frontend/` or `scripts/`, or the Compose file itself. The workflow builds
+the production frontend image but does not start the frontend container, so
+the frontend part of `docker compose up` is not exercised by CI.
 
 ```bash
 python scripts/smoke_test.py --base-url http://127.0.0.1:8000
@@ -174,15 +188,14 @@ Some tests need something that may not be on your machine and are skipped
 with a stated reason when it is missing:
 
 - three rate limiter tests need a Redis server on `localhost:6379`;
-- four Slither tests need a working `solc`;
+- five Slither tests need a working `solc` on the `PATH`;
 - seven tests in `test_performance.py` need a backend already listening on
-  `localhost:8000`;
-- one test in `test_scan_helpers.py` covers a fallback that is only active
-  when the security modules cannot be imported, and is always skipped.
+  `localhost:8000`.
 
-CI provides Redis and `solc` and sets `REQUIRE_REDIS=1` and
-`REQUIRE_SOLC=1`, which turn those skips into failures. The live-server
-tests and the fallback test are skipped in CI too.
+Without Redis, `solc` and a running backend that is 15 skipped tests and no
+failure. CI provides Redis and `solc` and sets `REQUIRE_REDIS=1` and
+`REQUIRE_SOLC=1`, which turn those skips into failures. The seven
+live-server tests are skipped in CI too.
 
 Linters, as run by CI:
 
@@ -206,7 +219,7 @@ Base path `/api/v1`. Request and response schemas are in `/docs`.
 | GET | `/api/v1/scans` | optional | List the caller's scans, newest first (`skip`, `limit` up to 100) |
 | GET | `/api/v1/scans/{id}` | optional | One scan with its findings |
 | DELETE | `/api/v1/scans/{id}` | required | Delete a scan created with the same key |
-| GET | `/health`, `/health/live`, `/health/ready`, `/health/startup` | none | Status of the service, database and Redis |
+| GET | `/health`, `/health/live`, `/health/ready`, `/health/startup` | none | Status of the service, database and Redis. `/health/ready` adds disk, memory and timing checks; each check is reported as a status only |
 | GET | `/` | none | Name, version and links |
 | GET | `/metrics` | operator | Prometheus metrics |
 | GET | `/api/v1/info` | operator | Version, environment and upload limits |
@@ -246,8 +259,10 @@ each finding has `title`, `severity`, `description`, `line_number` and
   unsalted, which is acceptable only because the keys are random and long.
 - A key is valid if its hash is stored, it is active, not revoked, not
   expired and, if it has an IP allow-list, the client address is on it.
-- A key that is sent but not valid is answered with 401 on every endpoint.
-  It is never treated as "no key".
+- A key that is sent but not valid is answered with 401 on every endpoint
+  that takes a key: the scan endpoints and the operator endpoints. There it
+  is never treated as "no key". The health endpoints, `/` and the API
+  documentation do not read the header and answer the same with any value.
 - All keys are equal apart from their rate limit tier. There are no roles:
   any valid key can read the operator endpoints and empty the caches.
 
@@ -265,14 +280,18 @@ each finding has `title`, `severity`, `description`, `line_number` and
 
 Implemented in
 [`backend/app/core/rate_limit.py`](backend/app/core/rate_limit.py) as a
-middleware in front of every route except `/health`, `/metrics`, `/docs`,
-`/redoc` and `/openapi.json`.
+middleware in front of every route except `/health`, `/docs`, `/redoc` and
+`/openapi.json`. The exemption is an exact match on the routed path, so
+`/health/live` and `/health/ready` are counted. CORS preflight requests are
+answered by the CORS middleware before they reach the limiter and are not
+counted.
 
 - **Who is counted.** A request with a valid key is counted per key (bucket
   named after the key's database ID). Every other request, including one
   with an unknown, revoked or expired key, is counted per client address.
   The header value never becomes part of a bucket name, so sending random
-  keys does not create new buckets.
+  keys does not create new buckets. IPv4 clients are counted per address,
+  IPv6 clients per /64 network.
 - **Client address.** The TCP peer address. `X-Forwarded-For` is read only
   when the peer is listed in `TRUSTED_PROXIES` (addresses or CIDR ranges,
   empty by default). The header is then read from the right, skipping
@@ -297,9 +316,16 @@ middleware in front of every route except `/health`, `/metrics`, `/docs`,
   per address.
 
 There are no per-route limits. A scan costs the same as any other request.
+A request that carries an `X-API-Key` header causes one database lookup
+before the limit is checked, also for a client that is already limited.
 
 ### Input handling
 
+- A request body larger than `MAX_REQUEST_BODY_SIZE` (default 6 MB) is
+  refused with 413 while it is received, with or without a `Content-Length`
+  header, before it is parsed.
+- Scan IDs above 2147483647, the range of the ID column, are refused with
+  422.
 - Uploads must have a `.sol` extension, a `text/plain` or
   `application/octet-stream` content type, valid UTF-8 content without null
   bytes, and a filename without path separators, `..` or null bytes.
@@ -310,18 +336,28 @@ There are no per-route limits. A scan costs the same as any other request.
   names are reduced to word characters, spaces, dots and dashes.
 - Database access goes through the SQLAlchemy ORM with bound parameters.
 - Unexpected errors are returned as a JSON 500 without exception text or
-  tracebacks.
+  tracebacks. `/health/ready` reports each check as a status and writes the
+  detail (driver error text, disk and memory figures) to the log.
 
 ### Response headers
 
-Every response carries `X-Frame-Options: DENY`,
-`X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`
-and a `Content-Security-Policy`. The policy allows `'unsafe-inline'` and
-`'unsafe-eval'` for scripts, so it does little against script injection; the
-API itself returns JSON only. `Strict-Transport-Security` is sent only when
-the application sees the request as HTTPS, which behind a TLS-terminating
-proxy it does not, so the proxy has to add it. CORS allows the origins in
-`CORS_ORIGINS` (default `http://localhost:5173`).
+Responses carry `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
+`X-XSS-Protection: 0`, `Referrer-Policy`, `Permissions-Policy` and a
+`Content-Security-Policy`. The header middleware is the outermost layer, so
+this includes 429 responses from the rate limiter, 413 responses for
+oversized bodies, error responses and CORS preflight answers. The one
+exception is the 500 for an exception that no handler caught: Starlette
+produces it outside all middleware, so it has none of these headers and no
+CORS header.
+
+The policy allows `'unsafe-inline'` and `'unsafe-eval'` for scripts, so it
+does little against script injection; the API itself returns JSON only.
+`Strict-Transport-Security` is sent only when the application sees the
+request as HTTPS, which behind a TLS-terminating proxy it does not, so the
+proxy has to add it. CORS allows the origins in `CORS_ORIGINS` (default
+`http://localhost:5173`); a response to any other origin has no
+`Access-Control-Allow-Origin` header. uvicorn's `Server` header is switched
+off with `--no-server-header` in the commands above and in the Dockerfiles.
 
 ## Known limitations
 
@@ -329,7 +365,8 @@ proxy it does not, so the proxy has to add it. CORS allows the origins in
   negatives (see above). Slither only contributes when `solc` is installed
   and its version satisfies the contract's pragma; only one compiler version
   is installed.
-- The response does not tell the caller whether Slither ran.
+- Whether Slither ran is stated only in the `summary` text of a scan, not in
+  a field of its own, and the reason for a skipped run is only in the log.
 - Scans submitted without a key are public and cannot be deleted through the
   API. There is no retention limit: scans, including the submitted source,
   stay in the database until removed by hand.
@@ -341,6 +378,15 @@ proxy it does not, so the proxy has to add it. CORS allows the origins in
   for up to `SLITHER_TIMEOUT` seconds (default 60); there is no job queue.
 - `/docs`, `/redoc` and `/openapi.json` are public unless
   `ENABLE_API_DOCS=False`.
+- The request body limit covers the whole body. An uploaded file below it
+  is still received in full (kept in memory up to 1 MB, in a temporary file
+  above that) before the 5 MB upload check and the 500,000 character check
+  run.
+- The frontend container of `docker-compose.yml` is not started in CI.
+- `setuptools` is pinned below 81 because Slither 0.10.1 imports
+  `pkg_resources`. Two advisories for that range (CVE-2026-59890 and
+  GHSA-xmj3-9gf7-h52w) concern building and installing packages, which the
+  running service does not do.
 - `docker-compose.yml` is a development setup: default database password,
   ports published on all interfaces, source mounted into the container, hot
   reload.
